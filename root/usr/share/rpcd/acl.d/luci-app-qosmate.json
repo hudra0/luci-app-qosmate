@@ -9,7 +9,6 @@
             },
             "uci": [ "qosmate" ],
             "file": {
-                "/etc/qosmate.sh": [ "read" ],         
                 "/etc/init.d/qosmate": [ "read", "exec" ],
                 "/etc/hotplug.d/iface/13-qosmateHotplug": [ "read" ],
                 "/etc/config/qosmate": [ "read" ],   
@@ -30,7 +29,6 @@
             },
             "uci": [ "qosmate" ],
             "file": {
-                "/etc/qosmate.sh": [ "write" ],
                 "/etc/init.d/qosmate": [ "write" ],                   
                 "/etc/hotplug.d/iface/13-qosmateHotplug": [ "write" ],
                 "/etc/qosmate.d/custom_rules.nft": [ "write" ],
