@@ -304,6 +304,10 @@ return view.extend({
             ]).then(function(res) {
                 var output = res[0];
                 
+                // A backend from a package has no update channel
+                if (/^Update channel: package$/m.test(output))
+                    return E('em', {}, _('Updates are installed with apk or in System → Software.'));
+
                 const backendChannelMatch = output.match(/Backend versions:[\s\S]*?Update channel: (.+)/);
                 const frontendChannelMatch = output.match(/Frontend versions:[\s\S]*?Update channel: (.+)/);
                 

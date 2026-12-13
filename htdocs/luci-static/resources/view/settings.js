@@ -43,6 +43,17 @@ var versionInfo = {
     backend: { current: 'Unknown', latest: 'Unknown', channel: 'Unknown' },
     frontend: { current: 'Unknown', latest: 'Unknown', channel: 'Unknown' }
 };
+// The installed packages, set when the backend comes from a package. apk then installs the updates.
+var packageInfo = null;
+
+// A package installation does not start while qosmate is disabled: activate enables it first,
+// or restarts it when it is enabled already. Unlike start, activate fails when the setup fails.
+function activateService() {
+    return fs.exec('/etc/init.d/qosmate', ['activate']).then(function(res) {
+        if (res.code !== 0)
+            throw (res.stderr || res.stdout || '').trim() || _('exit code %d').format(res.code);
+    });
+}
 
 // Check if Software Flow Offloading is enabled  
 function isSfoEnabled() {
@@ -77,6 +88,14 @@ function pollAutoSetupOutput(outputFile, tries, lastError) {
 function fetchVersionInfo() {
     return fs.exec_direct('/etc/init.d/qosmate', ['check_version'])
         .then(function(output) {
+            // A backend from a package lists the installed packages and has no update check
+            if (/^Update channel: package$/m.test(output)) {
+                packageInfo = output.split('\n').filter(function(line) {
+                    return /^(luci-app-)?qosmate-/.test(line);
+                }).map(function(line) { return line.split(' ')[0]; });
+                return versionInfo;
+            }
+
             // Check for API limit error
             if (output.includes('HTTP error 403') || output.includes('API rate limit exceeded')) {
                 console.warn('GitHub API rate limit likely reached.');
@@ -229,6 +248,17 @@ return view.extend({
         o = s_info.option(form.DummyValue, '_version', _('Version Information'));
         o.rawhtml = true;
         o.render = function(section_id) {
+            if (packageInfo) {
+                return E('div', { 'class': 'cbi-value' }, [
+                    E('label', { 'class': 'cbi-value-title' }, _('Installed packages')),
+                    E('div', { 'class': 'cbi-value-field' }, [
+                        E('div', {}, packageInfo.join(', ')),
+                        E('div', { 'class': 'cbi-value-description' },
+                            _('Updates are installed with apk or in System → Software.'))
+                    ])
+                ]);
+            }
+
             // Determine if an update is available for backend
             var backendUpdateAvailable = versionInfo.backend.current !== versionInfo.backend.latest &&
                                          versionInfo.backend.current !== 'Unknown' &&
@@ -581,7 +611,7 @@ return view.extend({
                     E('button', {
                         'class': buttonStyle + ' cbi-button-apply',
                         'click': ui.createHandlerFn(this, function() {
-                            return fs.exec_direct('/etc/init.d/qosmate', ['start'])
+                            return (packageInfo ? activateService() : fs.exec_direct('/etc/init.d/qosmate', ['start']))
                                 .then(function() {
                                     ui.addNotification(null, E('p', _('QoSmate started')), 'success');
                                     window.setTimeout(function() { location.reload(); }, 1000);
@@ -736,7 +766,9 @@ return view.extend({
                                                             
                                                             uci.save()
                                                             .then(() => {
-                                                                return fs.exec_direct('/etc/init.d/qosmate', ['restart']);
+                                                                // restart does not start a disabled package installation
+                                                                return packageInfo ? activateService()
+                                                                    : fs.exec_direct('/etc/init.d/qosmate', ['restart']);
                                                             })
                                                             .then(() => {
                                                                 ui.hideModal();
