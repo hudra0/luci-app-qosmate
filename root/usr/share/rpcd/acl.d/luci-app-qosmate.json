@@ -4,6 +4,7 @@
         "read": {
             "ubus": {
                 "luci.qosmate": [ "getConntrackDSCP" ],
+                "luci-rpc": [ "getHostHints" ],
                 "luci.qosmate_stats": [ "getStats", "getHistoricalStats", "getRrdData", "getRuleCounters", "getAutorateStats" ],
                 "luci": [ "getInitList", "setInitAction", "getInitActionStatus", "exec" ]
             },

@@ -6,6 +6,7 @@
 'require fs';
 'require rpc';
 'require validation';
+'require network';
 
 var callInitAction = rpc.declare({
     object: 'luci',
@@ -75,6 +76,49 @@ function validateTargetField(section_id, value) {
     return true;
 }
 
+// LuCI versions without getIPHints() expose the older MAC-based helpers.
+// Host hints are suggestions only: the stored target remains an IP address.
+function getTargetHostChoices(hints) {
+    var choices = [], seen = Object.create(null);
+
+    function add(ip, label) {
+        if (typeof ip !== 'string' || seen[ip] ||
+            !/^[0-9a-fA-F:.]+$/.test(ip) ||
+            validateTargetField(null, ip) !== true)
+            return;
+
+        // Link-local IPv6 addresses are interface-scoped and not useful as
+        // unqualified forwarding targets. Skip loopback/unspecified addresses.
+        if (/^(?:fe[89ab][0-9a-f]:|ff[0-9a-f]{2}:)/i.test(ip) ||
+            /^(?:127\.|0\.0\.0\.0$|::$|::1$)/.test(ip))
+            return;
+
+        seen[ip] = true;
+        choices.push([ip, label && label !== ip ? label : ip]);
+    }
+
+    if (!hints)
+        return choices;
+
+    if (typeof hints.getIPHints === 'function') {
+        (hints.getIPHints() || []).forEach(function(hint) {
+            add(hint[0], hint[1]);
+        });
+    } else if (typeof hints.getMACHints === 'function') {
+        (hints.getMACHints() || []).forEach(function(hint) {
+            var mac = hint[0];
+            var label = typeof hints.getHostnameByMACAddr === 'function'
+                ? hints.getHostnameByMACAddr(mac) || mac : hint[1] || mac;
+            if (typeof hints.getIPAddrByMACAddr === 'function')
+                add(hints.getIPAddrByMACAddr(mac), label);
+            if (typeof hints.getIP6AddrByMACAddr === 'function')
+                add(hints.getIP6AddrByMACAddr(mac), label);
+        });
+    }
+
+    return choices;
+}
+
 return view.extend({
     handleSaveApply: function(ev) {
         return this.handleSave(ev)
@@ -100,8 +144,13 @@ return view.extend({
 
     render: function() {
         return Promise.all([
-            uci.load('qosmate')
-        ]).then(() => {
+            uci.load('qosmate'),
+            Promise.resolve().then(function() {
+                return network.getHostHints();
+            }).then(getTargetHostChoices).catch(function() {
+                return []; // Manual entry remains available if RPC is unavailable.
+            })
+        ]).then((data) => {
             var m, s, o;
 
             m = new form.Map('qosmate', _('QoSmate Rate Limits'),
@@ -121,6 +170,10 @@ return view.extend({
             o.placeholder = _('e.g., Guest Network Limit');
 
             o = s.taboption('general', form.DynamicList, 'target', _('Target Devices'));
+            data[1].forEach(function(hint) {
+                var ip = hint[0], name = hint[1];
+                o.value(ip, E('span', {}, [name === ip ? ip : name + ' (' + ip + ')']));
+            });
             o.datatype = 'string';
             o.placeholder = _('192.168.1.100, !=192.168.1.77, 2001:db8::1');
             o.rmempty = false;
@@ -136,7 +189,7 @@ return view.extend({
             o.renderWidget = function(section_id, option_index, cfgvalue) {
                 var widget = superRenderWidgetTarget.call(this, section_id, option_index, cfgvalue);
                 var descr = E('div', { 'class': 'cbi-value-description' }, 
-                    'IP/IPv6/CIDR addresses and subnets only. Exclusions: !=192.168.1.77, IP Sets: @vip_guests');
+                    _('Select a known host or enter an IP address, subnet, range, exclusion (e.g. !=192.168.1.77), or IP set (e.g. @vip_guests). Use static DHCP leases for persistent IP-based limits. IPv6 privacy addresses may change.'));
                 return E('div', {}, [widget, descr]);
             };
 
