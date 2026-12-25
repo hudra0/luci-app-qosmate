@@ -87,6 +87,10 @@ return view.extend({
             o = s.taboption('general', form.Value, 'name', _('Name'));
             o.rmempty = false;
             o.placeholder = _('e.g., Guest Network Limit');
+            o.validate = function(section_id, value) {
+                // The name becomes a quoted comment in the nftables rules
+                return (value && value.indexOf('"') !== -1) ? _('Name must not contain double quotes') : true;
+            };
 
             o = s.taboption('general', form.DynamicList, 'target', _('Target Devices'));
             o.datatype = 'string';
@@ -159,7 +163,7 @@ return view.extend({
                 if (!value || value === '') return true;
                 
                 // Only allow digits, comma, and period
-                if (!/^[0-9,\.]+$/.test(value)) {
+                if (!/^[0-9,.]+$/.test(value)) {
                     return _('Only digits and decimal separators allowed');
                 }
                 

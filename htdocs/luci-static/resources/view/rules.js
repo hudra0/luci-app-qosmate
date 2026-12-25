@@ -279,7 +279,8 @@ return view.extend({
             return E('span', {'style': 'color: #999; font-size: 0.9em;'}, '-');
         }
         
-        var stats = this.counterData[ruleName];
+        // The backend leaves double quotes out of the comment the counter is found by
+        var stats = this.counterData[String(ruleName).replace(/"/g, '')];
         if (!stats || stats.packets === 0) {
             return E('span', {'style': 'color: #999; font-size: 0.9em;'}, _('no activity'));
         }
@@ -374,6 +375,10 @@ return view.extend({
 
         o = s.taboption('general', form.Value, 'name', _('Name'));
         o.rmempty = false;
+        o.validate = function(section_id, value) {
+            // The name becomes a quoted comment in the nftables rules
+            return (value && value.indexOf('"') !== -1) ? _('Name must not contain double quotes') : true;
+        };
 
         o = s.option(form.DummyValue, 'proto', _('Protocol'));
         o.cfgvalue = function(section_id) {
