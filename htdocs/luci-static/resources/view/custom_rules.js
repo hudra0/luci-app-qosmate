@@ -4,50 +4,102 @@
 'require ui';
 'require uci';
 'require fs';
-'require rpc';
 
-var callInitAction = rpc.declare({
-    object: 'luci',
-    method: 'setInitAction',
-    params: ['name', 'action'],
-    expect: { result: false }
-});
+var CUSTOM_FILE = '/etc/qosmate.d/custom_rules.nft';
+var INLINE_FILE = '/etc/qosmate.d/inline_dscptag.nft';
+var CUSTOM_CHECK_FILE = '/tmp/qosmate_custom_rules_check.nft';
+var INLINE_CHECK_FILE = '/tmp/qosmate_inline_rules_check.nft';
+var RESULT_FILE = '/tmp/qosmate_custom_rules_validation.txt';
+
+function wrapTable(rules) {
+    rules = rules.trim();
+    return rules ? `table inet qosmate_custom {\n${rules}\n}` : '';
+}
+
+function unwrapTable(content) {
+    return content.replace(/^table\s+inet\s+qosmate_custom\s*{/, '').replace(/}\s*$/, '').trim();
+}
+
+// The rules are no part of the UCI config, so LuCI does not announce a change of them. 'reload'
+// does nothing if qosmate is stopped or runs with these rules already. It runs in the background,
+// like the reload after a change of the config.
+function reloadService() {
+    return fs.exec_direct('/etc/init.d/qosmate', ['service_detached', 'reload']).then(function(res) {
+        // An older backend prints its usage instead of the path of the output file
+        if (res.charAt(0) !== '/')
+            throw new Error(_('The backend is too old, please update it.'));
+    });
+}
 
 return view.extend({
-    handleSaveApply: function(ev) {
-        return this.handleSave(ev)
-            .then(() => {
-                return ui.changes.apply();
-            })
-            .then(() => {
-                return callInitAction('qosmate', 'restart');
-            })
-            .then(() => {
-                ui.addNotification(null, E('p', _('All rules have been saved and applied.')), 'success');
-            })
-            .catch((err) => {
-                ui.addNotification(null, E('p', _('Failed to save settings or restart QoSmate: ') + err.message), 'error');
+    load: function() {
+        return Promise.all([
+            fs.read(CUSTOM_FILE).then(unwrapTable).catch(() => ''),
+            fs.read(INLINE_FILE).catch(() => ''),
+            fs.read(RESULT_FILE).catch(() => '')
+        ]);
+    },
+
+    // Checks the given files, or the installed ones, and shows the result
+    validate: function(files) {
+        return fs.exec_direct('/etc/init.d/qosmate', ['validate_custom_rules'].concat(files || []))
+            .then(() => fs.read(RESULT_FILE))
+            .then((result) => {
+                var passed = result.includes('Overall validation: PASSED');
+                this.resultNode.textContent = result;
+                if (passed)
+                    ui.addNotification(null, E('p', _('Rules validation successful.')), 'success');
+                else
+                    ui.addNotification(null, E('p', _('Rules validation failed. Please check the validation result below.')), 'warning');
+                return passed;
             });
     },
 
-    load: function() {
-        return Promise.all([
-            fs.read('/etc/qosmate.d/custom_rules.nft')
-                .then(content => {
-                    content = content.replace(/^table\s+inet\s+qosmate_custom\s*{/, '');
-                    content = content.replace(/}\s*$/, '');
-                    return content.trim();
-                })
-                .catch(() => ''),
-            fs.read('/etc/qosmate.d/inline_dscptag.nft')
-                .catch(() => ''),
-            fs.read('/tmp/qosmate_custom_rules_validation.txt')
-                .catch(() => '')
-        ]);
+    // Writes one of the two files, unless it holds this text already
+    store: function(name, text) {
+        if (text === this.rules[name])
+            return Promise.resolve();
+        return fs.write(name === 'custom' ? CUSTOM_FILE : INLINE_FILE, name === 'custom' ? wrapTable(text) : text).then(() => {
+            this.rules[name] = text;
+            this.stored = true;
+        });
+    },
+
+    handleSave: function(ev) {
+        this.stored = false;
+        return this.super('handleSave', [ev]).then(() => this.stored ? this.validate() : null);
+    },
+
+    handleSaveApply: function(ev, mode) {
+        return this.super('handleSave', [ev])
+            .then(() => this.validate())
+            .then((passed) => {
+                if (!passed) {
+                    ui.addNotification(null, E('p', _('The rules have been saved but not applied.')), 'warning');
+                    return;
+                }
+                return uci.changes().then((changes) => {
+                    // Applying a changed config makes QoSmate reload as well
+                    return (changes.qosmate ? Promise.resolve() : reloadService()).then(() => {
+                        ui.addNotification(null, E('p', _('All rules have been saved and are being applied.')), 'success');
+                        if (Object.keys(changes).length)
+                            ui.changes.apply(mode == '0');
+                    });
+                });
+            })
+            .catch((err) => {
+                ui.addNotification(null, E('p', {}, [ _('Failed to save settings or restart QoSmate: ') + err.message ]), 'error');
+            });
     },
 
     render: function([customRules, inlineRules, validationResult]) {
         var m, s, o;
+        var view = this;
+
+        this.rules = { custom: customRules, inline: inlineRules };
+        this.resultNode = E('pre', {
+            'style': 'background:rgba(255,255,255,0.1); border:1px solid rgba(128,128,128,0.3); padding:6px; margin:4px 0; border-radius:3px; font-size:11px; white-space:pre-wrap; font-family:monospace;'
+        }, [ validationResult || _('No validation performed yet') ]);
 
         m = new form.Map('qosmate', _('QoSmate Custom Rules'),
             _('Define custom nftables rules for advanced traffic control.'));
@@ -71,26 +123,9 @@ return view.extend({
                     E('button', {
                         'class': 'btn cbi-button-negative',
                         'click': ui.createHandlerFn(this, function() {
-                            var customTextarea = document.querySelector('textarea[name="cbid.qosmate.custom_rules.custom_rules"]');
-                            if (customTextarea) {
-                                customTextarea.value = '';
-                            }
-                            
-                            var inlineTextarea = document.querySelector('textarea[name="cbid.qosmate.custom_rules.inline_rules"]');
-                            if (inlineTextarea) {
-                                inlineTextarea.value = '';
-                            }
-                            
-                            return fs.remove('/etc/qosmate.d/custom_rules.nft')
-                                .then(() => {
-                                    return fs.remove('/etc/qosmate.d/inline_dscptag.nft');
-                                })
-                                .then(() => {
-                                    return ui.changes.apply();
-                                })
-                                .then(() => {
-                                    return callInitAction('qosmate', 'restart');
-                                })
+                            return view.store('custom', '')
+                                .then(() => view.store('inline', ''))
+                                .then(reloadService)
                                 .then(() => {
                                     ui.hideModal();
                                     ui.addNotification(null, E('p', _('All rules have been erased and changes applied.')), 'success');
@@ -100,7 +135,7 @@ return view.extend({
                                 })
                                 .catch((err) => {
                                     ui.hideModal();
-                                    ui.addNotification(null, E('p', _('Failed to erase custom rules or apply changes: ') + err.message), 'error');
+                                    ui.addNotification(null, E('p', {}, [ _('Failed to erase custom rules or apply changes: ') + err.message ]), 'error');
                                 });
                         })
                     }, _('Erase'))
@@ -130,28 +165,14 @@ return view.extend({
             '}' +
             '</pre></div></div>';
         o.load = function(section_id) {
-            return customRules;
+            return view.rules.custom;
         };
         o.write = function(section_id, formvalue) {
-            // Prepare the new custom rules (only the table definition)
-            const newRules = `table inet qosmate_custom {
-${formvalue.trim()}
-}`;
-
-            // Delete the existing table before applying new rules
-            // If deletion fails (table doesn't exist), ignore the error
-            return fs.exec('nft', ['delete', 'table', 'inet', 'qosmate_custom'])
-                .catch(() => { /* ignore deletion error */ })
-                .then(() => fs.write('/etc/qosmate.d/custom_rules.nft', newRules))
-                .then(() => fs.exec('/etc/init.d/qosmate', ['validate_custom_rules']))
-                .then(() => fs.read('/tmp/qosmate_custom_rules_validation.txt'))
-                .then((result) => {
-                    if (result.includes('Overall validation: PASSED')) {
-                        ui.addNotification(null, E('p', _('Rules validation successful.')), 'success');
-                    } else {
-                        ui.addNotification(null, E('p', _('Rules validation failed. Please check the validation result below.')), 'warning');
-                    }
-                });
+            return view.store('custom', formvalue.trim());
+        };
+        // Called instead of write when the field was emptied
+        o.remove = function(section_id) {
+            return view.store('custom', '');
         };
 
         o = s.option(form.TextValue, 'inline_rules', _('Inline Extra Rules'));
@@ -175,96 +196,32 @@ ${formvalue.trim()}
             'udp sport 5060-5070 ip dscp set ef comment "SIP/RTP VoIP traffic"' +
             '</pre></div></div>';
         o.load = function(section_id) {
-            return inlineRules;
+            return view.rules.inline;
         };
         o.write = function(section_id, formvalue) {
-            return fs.write('/etc/qosmate.d/inline_dscptag.nft', formvalue || '')
-                .then(() => fs.exec('/etc/init.d/qosmate', ['validate_custom_rules']))
-                .then(() => fs.read('/tmp/qosmate_custom_rules_validation.txt'))
-                .then((result) => {
-                    if (result.includes('Overall validation: PASSED')) {
-                        ui.addNotification(null, E('p', _('Rules validation successful.')), 'success');
-                    } else {
-                        ui.addNotification(null, E('p', _('Rules validation failed. Please check the validation result below.')), 'warning');
-                    }
-                });
+            return view.store('inline', formvalue);
+        };
+        o.remove = function(section_id) {
+            return view.store('inline', '');
         };
 
         o = s.option(form.DummyValue, '_validation_result', _('Validation Result'));
-        o.rawhtml = true;
-        o.default = validationResult
-            ? '<div class="cbi-section-node" style="margin-top: 8px; min-width: 700px;">' +
-                '<pre style="background:rgba(255,255,255,0.1); border:1px solid rgba(128,128,128,0.3); padding:6px; margin:4px 0; border-radius:3px; font-size:11px; white-space:pre-wrap; font-family:monospace;">' +
-                validationResult + '</pre></div>'
-            : _('No validation performed yet');
+        o.renderWidget = function(section_id) {
+            return E('div', { 'id': this.cbid(section_id), 'class': 'cbi-section-node', 'style': 'margin-top: 8px; min-width: 700px;' }, view.resultNode);
+        };
 
         o = s.option(form.Button, '_validate', _('Validate Rules'));
         o.inputstyle = 'apply';
         o.inputtitle = _('Validate');
-        o.onclick = function(ev) {
-            var map = this.map;
-            var section_id = 'custom_rules'; // Assuming this is the correct section_id
-        
-            var customRulesTextarea = document.getElementById('widget.cbid.qosmate.' + section_id + '.custom_rules');
-            var inlineRulesTextarea = document.getElementById('widget.cbid.qosmate.' + section_id + '.inline_rules');
-            
-            if (!customRulesTextarea || !inlineRulesTextarea) {
-                ui.addNotification(null, E('p', _('Error: Could not find rules textareas')), 'error');
-                return;
-            }
-        
-            var currentCustomRules = customRulesTextarea.value;
-            var currentInlineRules = inlineRulesTextarea.value;
-            var fullCustomContent = `table inet qosmate_custom {\n${currentCustomRules.trim()}\n}`;
-        
-            ui.showModal(_('Validating Rules'), [
-                E('p', { 'class': 'spinning' }, _('Please wait while the rules are being validated...'))
-            ]);
-        
-            return fs.write('/etc/qosmate.d/custom_rules.nft', fullCustomContent)
-                .then(() => {
-                    return fs.write('/etc/qosmate.d/inline_dscptag.nft', currentInlineRules || '');
-                })
-                .then(() => {
-                    return fs.exec('/etc/init.d/qosmate', ['validate_custom_rules']);
-                })
-                .then(() => {
-                    return fs.read('/tmp/qosmate_custom_rules_validation.txt');
-                })
-                .then((result) => {
-                    ui.hideModal();
-                    if (result.includes('Overall validation: PASSED')) {
-                        ui.addNotification(null, E('p', _('Rules validation successful.')), 'success');
-                    } else {
-                        ui.addNotification(null, E('p', _('Rules validation failed. Please check the validation result below.')), 'warning');
-                    }
-                    var validationResultElement = document.getElementById('cbid.qosmate.custom_rules._validation_result');
-                    if (validationResultElement) {
-                        validationResultElement.innerHTML = '<div class="cbi-section-node" style="margin-top: 8px; min-width: 700px;">' +
-                            '<pre style="background:rgba(255,255,255,0.1); border:1px solid rgba(128,128,128,0.3); padding:6px; margin:4px 0; border-radius:3px; font-size:11px; white-space:pre-wrap; font-family:monospace;">' +
-                            result + '</pre></div>';
-                    }
-                    ui.showModal(_('Finalizing Validation'), [
-                        E('p', { 'class': 'spinning' }, _('Finalizing validation results, please wait...'))
-                    ]);
-                    
-                    setTimeout(function() {
-                        window.location.reload();
-                    }, 2000);
-                })
+        o.onclick = function(ev, section_id) {
+            // Checks copies: the installed files and the loaded rules stay as they are
+            return fs.write(CUSTOM_CHECK_FILE, wrapTable(this.section.formvalue(section_id, 'custom_rules') || ''))
+                .then(() => fs.write(INLINE_CHECK_FILE, this.section.formvalue(section_id, 'inline_rules') || ''))
+                .then(() => view.validate([CUSTOM_CHECK_FILE, INLINE_CHECK_FILE]))
                 .catch((err) => {
-                    ui.hideModal();
-                    ui.addNotification(null, E('p', _('Error during validation: ') + err), 'error');
-                    
-                    ui.showModal(_('Finalizing Validation'), [
-                        E('p', { 'class': 'spinning' }, _('Finalizing validation results, please wait...'))
-                    ]);
-                    
-                    setTimeout(function() {
-                        window.location.reload();
-                    }, 2000);
+                    ui.addNotification(null, E('p', _('Error during validation: ') + err.message), 'error');
                 });
-            };
+        };
 
         // Add toggle functionality
         if (typeof window.toggleExample === 'undefined') {
