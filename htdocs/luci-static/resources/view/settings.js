@@ -3,19 +3,11 @@
 'require form';
 'require ui';
 'require uci';
-'require rpc';
 'require fs';
 'require poll';
 'require tools.widgets as widgets';
 const UI_VERSION = '1.2.0';
 const UI_UPD_CHANNEL = 'release';
-
-var callInitAction = rpc.declare({
-    object: 'luci',
-    method: 'setInitAction',
-    params: ['name', 'action'],
-    expect: { result: false }
-});
 
 function createStatusText(status, text) {
     var colors = {
@@ -163,28 +155,6 @@ function fetchVersionInfo() {
 }
 
 return view.extend({
-    handleSaveApply: function(ev) {
-        return this.handleSave(ev)
-            .then(() => ui.changes.apply())
-            .then(() => uci.load('qosmate'))
-            .then(() => uci.get_first('qosmate', 'global', 'enabled'))
-            .then(enabled => {
-                if (enabled === '0') {
-                    return fs.exec_direct('/etc/init.d/qosmate', ['stop']);
-                } else {
-                    return fs.exec_direct('/etc/init.d/qosmate', ['restart']);
-                }
-            })
-            .then(() => {
-                ui.hideModal();
-                window.location.reload();
-            })
-            .catch(err => {
-                ui.hideModal();
-                ui.addNotification(null, E('p', _('Failed to save settings or update QoSmate service: ') + err.message));
-            });
-    },
-
     load: function() {
         return Promise.all([
             uci.load('qosmate'),

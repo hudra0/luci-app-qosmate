@@ -1,20 +1,10 @@
 'use strict';
 'require view';
-'require ui';
 'require uci';
 'require form';
 'require rpc';
-'require fs';
 'require poll';
 'require validation';
-'require tools.widgets as widgets';
-
-var callInitAction = rpc.declare({
-    object: 'luci',
-    method: 'setInitAction',
-    params: ['name', 'action'],
-    expect: { result: false }
-});
 
 var callRuleCounters = rpc.declare({
     object: 'luci.qosmate_stats',
@@ -316,28 +306,6 @@ return view.extend({
             'style': 'color: #0a84ff; font-size: 0.9em; font-weight: 500;',
             'title': `Total: ${totalPackets} packets, ${(stats.bytes / 1024).toFixed(1)} KB${breakdown}`
         }, displayText);
-    },
-
-    handleSaveApply: function(ev) {
-        return this.handleSave(ev)
-            .then(() => ui.changes.apply())
-            .then(() => uci.load('qosmate'))
-            .then(() => uci.get_first('qosmate', 'global', 'enabled'))
-            .then(enabled => {
-                if (enabled === '0') {
-                    return fs.exec_direct('/etc/init.d/qosmate', ['stop']);
-                } else {
-                    return fs.exec_direct('/etc/init.d/qosmate', ['restart']);
-                }
-            })
-            .then(() => {
-                ui.hideModal();
-                window.location.reload();
-            })
-            .catch(err => {
-                ui.hideModal();
-                ui.addNotification(null, E('p', _('Failed to save settings or update QoSmate service: ') + err.message));
-            });
     },
 
     render: function() {
