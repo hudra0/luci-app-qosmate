@@ -10,6 +10,7 @@ PKG_LICENSE_FILES:=LICENSE
 
 include $(INCLUDE_DIR)/package.mk
 
+# The pages rely on the service of the same release
 define Package/luci-app-qosmate
   SECTION:=luci
   CATEGORY:=LuCI
@@ -18,6 +19,7 @@ define Package/luci-app-qosmate
   PKGARCH:=all
   URL:=https://github.com/hudra0/luci-app-qosmate
   DEPENDS:=+qosmate +luci-base +luci-lib-jsonc +lua +jq
+  EXTRA_DEPENDS:=qosmate (>=$(PKG_VERSION))
 endef
 
 define Package/luci-app-qosmate/description
