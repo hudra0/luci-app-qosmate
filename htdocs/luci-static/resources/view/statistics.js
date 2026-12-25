@@ -2,10 +2,7 @@
 'require view';
 'require poll';
 'require rpc';
-'require ui';
-'require form';
 'require dom';
-'require fs';
 'require uci';
 
 // Define RPC calls
@@ -15,15 +12,10 @@ var callQoSmateStats = rpc.declare({
     expect: { }
 });
 
-var callQoSmateHistoricalStats = rpc.declare({
+var callQoSmateAutorateStats = rpc.declare({
     object: 'luci.qosmate_stats',
-    method: 'getHistoricalStats',
-    expect: { }
-});
-
-var callQoSmateRrdData = rpc.declare({
-    object: 'luci.qosmate_stats',
-    method: 'getRrdData',
+    method: 'getAutorateStats',
+    params: [ 'since', 'flash' ],
     expect: { }
 });
 
@@ -33,10 +25,6 @@ var formatSize = function(bytes) {
     if (bytes == 0) return '0 B';
     var i = parseInt(Math.floor(Math.log(bytes) / Math.log(1024)));
     return Math.round(bytes / Math.pow(1024, i) * 100) / 100 + ' ' + sizes[i];
-};
-
-var convertToKbps = function(bytesPerSecond) {
-    return (bytesPerSecond * 8 / 1000).toFixed(2) + ' Kbit/s';
 };
 
 // Format time value intelligently (microseconds to ms or s when appropriate)
@@ -57,32 +45,10 @@ var formatTime = function(microseconds) {
     }
 };
 
-// Parse size string like "10.5 MiB" to bytes
-var parseSizeToBytes = function(sizeStr) {
-    if (!sizeStr || typeof sizeStr !== 'string') return 0;
-    
-    var numericPart = parseFloat(sizeStr);
-    var unit = sizeStr.split(' ')[1];
-    var multiplier = 1;
-    
-    if (unit === 'KiB') multiplier = 1024;
-    else if (unit === 'MiB') multiplier = 1024 * 1024;
-    else if (unit === 'GiB') multiplier = 1024 * 1024 * 1024;
-    else if (unit === 'TiB') multiplier = 1024 * 1024 * 1024 * 1024;
-    
-    return numericPart * multiplier;
-};
-
 // Convert bytes to Kbits
 var bytesToKbits = function(bytes) {
     return (bytes * 8 / 1000).toFixed(2);
 };
-
-var callQoSmateAutorateStats = rpc.declare({
-    object: 'luci.qosmate_stats',
-    method: 'getAutorateStats',
-    expect: { }
-});
 
 // Standard chart colors
 var chartColors = ['#4CAF50', '#2196F3', '#FFC107', '#F44336', '#9C27B0', '#795548', '#FF9800', '#607D8B'];
@@ -253,102 +219,136 @@ var TimeSeriesChart = {
     }
 };
 
-// Statistics tables and charts are rendered with translated headings, so they
-// have to be grouped into the Egress/Ingress tabs by comparing against the
-// translations as well. A plain English keyword match such as
-// title.includes('Egress') dropped every table and chart in a non-English UI.
-var qosmateEgressHeadings = [
-    'CAKE Egress Statistics',
-    'CAKE Statistics for Default Class (Egress)',
-    'Egress Bytes Sent by Class',
-    'Egress Bytes Sent by Tin',
-    'Egress Dropped Packets by Class',
-    'Egress Dropped Packets by Tin',
-    'Egress Packets Sent by Class',
-    'Egress Packets Sent by Tin',
-    'HFSC Egress Class Statistics',
-    'HTB Egress Class Statistics',
-    'Hybrid Egress Class Statistics'
-];
-
-var qosmateIngressHeadings = [
-    'CAKE Ingress Statistics',
-    'CAKE Statistics for Default Class (Ingress)',
-    'HFSC Ingress Class Statistics',
-    'HTB Ingress Class Statistics',
-    'Hybrid Ingress Class Statistics',
-    'Ingress Bytes Sent by Class',
-    'Ingress Bytes Sent by Tin',
-    'Ingress Dropped Packets by Class',
-    'Ingress Dropped Packets by Tin',
-    'Ingress Packets Sent by Class',
-    'Ingress Packets Sent by Tin'
-];
-
-var isEgressHeading = function(heading) {
-    for (var i = 0; i < qosmateEgressHeadings.length; i++)
-        if (heading === _(qosmateEgressHeadings[i]))
-            return true;
-    return false;
+// Headings of the tables and charts for one direction
+var getTitles = function(direction) {
+    return direction === 'egress' ? {
+        cake: _('CAKE Egress Statistics'),
+        hfsc: _('HFSC Egress Class Statistics'),
+        hybrid: _('Hybrid Egress Class Statistics'),
+        htb: _('HTB Egress Class Statistics'),
+        defaultClass: _('CAKE Statistics for Default Class (Egress)'),
+        tinCharts: [ _('Egress Bytes Sent by Tin'), _('Egress Packets Sent by Tin'), _('Egress Dropped Packets by Tin') ],
+        classCharts: [ _('Egress Bytes Sent by Class'), _('Egress Packets Sent by Class'), _('Egress Dropped Packets by Class') ]
+    } : {
+        cake: _('CAKE Ingress Statistics'),
+        hfsc: _('HFSC Ingress Class Statistics'),
+        hybrid: _('Hybrid Ingress Class Statistics'),
+        htb: _('HTB Ingress Class Statistics'),
+        defaultClass: _('CAKE Statistics for Default Class (Ingress)'),
+        tinCharts: [ _('Ingress Bytes Sent by Tin'), _('Ingress Packets Sent by Tin'), _('Ingress Dropped Packets by Tin') ],
+        classCharts: [ _('Ingress Bytes Sent by Class'), _('Ingress Packets Sent by Class'), _('Ingress Dropped Packets by Class') ]
+    };
 };
 
-var isIngressHeading = function(heading) {
-    for (var i = 0; i < qosmateIngressHeadings.length; i++)
-        if (heading === _(qosmateIngressHeadings[i]))
-            return true;
-    return false;
+// Classes of the root qdisc in the order of the table: id, description, queue type (hybrid only)
+var getClasses = function(rootQdisc, gameqdisc) {
+    switch (rootQdisc) {
+        case 'hfsc':
+            return [
+                [ '1:15', _('Bulk') ],
+                [ '1:14', _('Low Priority') ],
+                [ '1:13', _('Normal') ],
+                [ '1:12', _('Fast Non-Realtime') ],
+                [ '1:11', _('High Priority (Realtime)') ]
+            ];
+        case 'hybrid':
+            return [
+                [ '1:11', _('Realtime Gaming'), gameqdisc || 'pfifo' ],
+                [ '1:13', _('Default (CAKE)'), 'cake' ],
+                [ '1:15', _('Bulk'), 'fq_codel' ]
+            ];
+        case 'htb':
+            return [
+                [ '1:11', _('Priority') ],
+                [ '1:13', _('Best Effort') ],
+                [ '1:15', _('Background') ]
+            ];
+        default:
+            return [];
+    }
+};
+
+// Tin name based on diffserv mode
+var getTinName = function(tinIndex, diffservMode) {
+    var names = {
+        diffserv3: [ 'Bulk', 'Best Effort', 'Voice' ],
+        diffserv4: [ 'Bulk', 'Best Effort', 'Video', 'Voice' ]
+    }[diffservMode];
+    return names ? (names[tinIndex] || 'Unknown') : 'Tin ' + tinIndex;
 };
 
 // Main view
 return view.extend({
     pollInterval: 5,
-    lastData: null,
-    charts: {},
     pollHandler: null,
     activeTabIndex: 0, // Track the active tab
     autorateData: null, // Persistent autorate state across polls
+    autorateHistory: [], // Rows of the last 60 minutes, collected over the polls
+    flashHistory: [], // Long-term history, fetched when a chart needs it
+    flashHistoryTime: 0,
     autorateTimeRange: '60m', // Active time range for autorate charts
 
     load: function() {
-        return Promise.all([
-            callQoSmateStats(),
-            callQoSmateHistoricalStats(),
-            callQoSmateRrdData(),
-            callQoSmateAutorateStats(),
-            uci.load('qosmate')
-        ]);
+        return uci.load('qosmate');
     },
 
-    // Helper function to create a poll handler with consistent behavior
-    createPollFunction: function() {
-        var view = this;
-        return function() {
-            return Promise.all([
-                callQoSmateStats(),
-                callQoSmateHistoricalStats(),
-                callQoSmateRrdData(),
-                callQoSmateAutorateStats()
-            ]).then(function(data) {
-                view.updateContent(data);
-                return data;
-            }).catch(function(error) {
-                // Simple error handling to show feedback when API calls fail
-                console.error('Error fetching QoS statistics:', error);
-                
-                // Find the content container
-                var contentContainer = document.querySelector('.qosmate-content-container');
-                if (contentContainer) {
-                    // Show error message
-                    dom.content(contentContainer, E('div', { 'class': 'cbi-section' }, [
-                        E('p', { 'class': 'alert-message warning' }, [
-                            _('Error loading QoS statistics. Please check if the QoSmate service is running.')
-                        ])
-                    ]));
-                }
-                
-                return null;
-            });
-        };
+    // Fetches the autorate data. The router only sends what the page does not have yet: the rows
+    // after the last one, and the long-term history (it changes once an hour) when it is shown.
+    fetchAutorate: function() {
+        var held = this.autorateHistory;
+        var since = held.length ? held[held.length - 1][0] : 0;
+        var needsFlash = this.autorateTimeRange !== '60m' && Date.now() - this.flashHistoryTime > 600000;
+
+        return callQoSmateAutorateStats(since, needsFlash ? 1 : 0).then(L.bind(function(ar) {
+            if (!ar || !ar.autorate_enabled)
+                return ar;
+
+            var rows = ar.history || [];
+            var last = this.autorateHistory.length ? this.autorateHistory[this.autorateHistory.length - 1][0] : 0;
+            if (rows.length) {
+                var newest = rows[rows.length - 1][0];
+                // The timestamps are uptimes and start over with the router
+                if (newest < since)
+                    this.autorateHistory = rows;
+                else
+                    this.autorateHistory = this.autorateHistory.concat(rows.filter(function(h) { return h[0] > last; }))
+                        .filter(function(h) { return h[0] >= newest - 3600; });
+            }
+            if (ar.flash_history) {
+                this.flashHistory = ar.flash_history;
+                this.flashHistoryTime = Date.now();
+            }
+
+            ar.history = this.autorateHistory;
+            ar.flash_history = this.flashHistory;
+            return ar;
+        }, this));
+    },
+
+    // Fetches everything the page shows and draws it
+    refresh: function() {
+        // Nobody looks at a hidden tab, so spare the router the work until it is shown again
+        if (document.hidden)
+            return Promise.resolve();
+
+        return Promise.all([
+            callQoSmateStats(),
+            this.fetchAutorate()
+        ]).then(L.bind(this.updateContent, this)).catch(function(error) {
+            // Simple error handling to show feedback when API calls fail
+            console.error('Error fetching QoS statistics:', error);
+
+            // Find the content container
+            var contentContainer = document.querySelector('.qosmate-content-container');
+            if (contentContainer) {
+                // Show error message
+                dom.content(contentContainer, E('div', { 'class': 'cbi-section' }, [
+                    E('p', { 'class': 'alert-message warning' }, [
+                        _('Error loading QoS statistics. Please check if the QoSmate service is running.')
+                    ])
+                ]));
+            }
+        });
     },
 
     // Create a table to display QoS statistics
@@ -388,7 +388,7 @@ return view.extend({
     },
 
     // Create a simple chart using DOM elements
-    createChart: function(id, title, data, labels, colors) {
+    createChart: function(title, data, labels) {
         var container = E('div', { 'class': 'chart-container', 'style': 'height: 250px; margin-bottom: 10px;' });
         var chartTitle = E('h3', { 'style': 'margin-bottom: 1.5em;' }, title);
         
@@ -415,12 +415,12 @@ return view.extend({
                                   value > 1000 ? (value / 1000).toFixed(1) + 'K' : value) : '0');
                 
                 var bar = E('div', { 
-                    'style': 'background-color: ' + (colors ? colors[i % colors.length] : '#0088cc') + 
+                    'style': 'background-color: ' + chartColors[i % chartColors.length] +
                              '; width: 80%; height: ' + (barHeight > 0 ? barHeight : 1) + 'px;' 
                 });
                 
                 var label = E('div', { 'style': 'font-size: 10px; margin-top: 5px; white-space: nowrap;' }, 
-                             labels ? labels[i] : '');
+                             labels[i]);
                 
                 barContainer.appendChild(valueLabel);
                 barContainer.appendChild(bar);
@@ -436,1567 +436,268 @@ return view.extend({
         return container;
     },
 
-    // Process CAKE statistics
-    processCakeStats: function(data) {
-        if (!data || (!data.cake_egress && !data.cake_ingress)) {
-            return { tables: [], charts: [] };
-        }
-        
-        var result = { tables: [], charts: [] };
-        var self = this;
-        
-        // Helper function to get tin name based on diffserv mode
-        function getTinName(tinIndex, diffservMode) {
-            if (diffservMode === 'diffserv3') {
-                return ['Bulk', 'Best Effort', 'Voice'][tinIndex] || 'Unknown';
-            } else if (diffservMode === 'diffserv4') {
-                return ['Bulk', 'Best Effort', 'Video', 'Voice'][tinIndex] || 'Unknown';
-            } else if (diffservMode === 'diffserv8') {
-                return ['Tin 0', 'Tin 1', 'Tin 2', 'Tin 3', 'Tin 4', 'Tin 5', 'Tin 6', 'Tin 7'][tinIndex] || 'Unknown';
-            } else {
-                return 'Tin ' + tinIndex;
-            }
-        }
-        
-        // Process CAKE egress statistics
-        if (data.cake_egress) {
-            var egressRows = [];
-            var diffservMode = data.cake_egress.options ? data.cake_egress.options.diffserv : 'diffserv4';
-            
-            if (data.cake_egress.tins) {
-                data.cake_egress.tins.forEach(function(tin, index) {
-                    egressRows.push([
-                        'Tin ' + index,
-                        // Convert threshold_rate from Byte/s to Kbit/s
-                        bytesToKbits(tin.threshold_rate) + ' Kbit/s',
-                        formatTime(tin.target_us),
-                        formatTime(tin.interval_us),
-                        // Add delay metrics (µs)
-                        formatTime(tin.peak_delay_us),
-                        formatTime(tin.avg_delay_us),
-                        formatTime(tin.base_delay_us),
-                        formatSize(tin.sent_bytes),
-                        tin.sent_packets,
-                        tin.drops,
-                        tin.ecn_mark
-                    ]);
-                });
-            }
-            
-            // Create table for CAKE egress tins
-            if (egressRows.length > 0) {
-                result.tables.push(self.createStatsTable(
-                    _('CAKE Egress Statistics'),
-                    [_('Tin'), _('Threshold'), _('Target'), _('Interval'), _('Peak Delay'), _('Avg Delay'), _('Sparse Delay'), _('Bytes'), _('Packets'), _('Dropped'), _('ECN Marked')],
-                    egressRows
-                ));
-                
-                // Create charts for CAKE egress stats
-                var tinLabels = egressRows.map(function(row, index) {
-                    return getTinName(index, diffservMode);
-                });
-                
-                var sentBytes = egressRows.map(function(row) { 
-                    return parseSizeToBytes(row[7]);
-                });
-                
-                var sentPackets = egressRows.map(function(row) { return parseInt(row[8]); });
-                var droppedPackets = egressRows.map(function(row) { return parseInt(row[9]); });
-                
-                result.charts.push(self.createChart(
-                    'cake-egress-bytes',
-                    _('Egress Bytes Sent by Tin'),
-                    sentBytes,
-                    tinLabels,
-                    chartColors
-                ));
-                
-                result.charts.push(self.createChart(
-                    'cake-egress-packets',
-                    _('Egress Packets Sent by Tin'),
-                    sentPackets,
-                    tinLabels,
-                    chartColors
-                ));
-                
-                result.charts.push(self.createChart(
-                    'cake-egress-dropped',
-                    _('Egress Dropped Packets by Tin'),
-                    droppedPackets,
-                    tinLabels,
-                    chartColors
-                ));
-            }
-        }
-        
-        // Process CAKE ingress statistics
-        if (data.cake_ingress) {
-            var ingressRows = [];
-            var diffservMode = data.cake_ingress.options ? data.cake_ingress.options.diffserv : 'diffserv4';
-            
-            if (data.cake_ingress.tins) {
-                data.cake_ingress.tins.forEach(function(tin, index) {
-                    ingressRows.push([
-                        'Tin ' + index,
-                        // Convert threshold_rate from Byte/s to Kbit/s
-                        bytesToKbits(tin.threshold_rate) + ' Kbit/s',
-                        formatTime(tin.target_us),
-                        formatTime(tin.interval_us),
-                        // Add delay metrics (µs)
-                        formatTime(tin.peak_delay_us),
-                        formatTime(tin.avg_delay_us),
-                        formatTime(tin.base_delay_us),
-                        formatSize(tin.sent_bytes),
-                        tin.sent_packets,
-                        tin.drops,
-                        tin.ecn_mark
-                    ]);
-                });
-            }
-            
-            // Create table for CAKE ingress tins
-            if (ingressRows.length > 0) {
-                result.tables.push(self.createStatsTable(
-                    _('CAKE Ingress Statistics'),
-                    [_('Tin'), _('Threshold'), _('Target'), _('Interval'), _('Peak Delay'), _('Avg Delay'), _('Sparse Delay'), _('Bytes'), _('Packets'), _('Dropped'), _('ECN Marked')],
-                    ingressRows
-                ));
-                
-                // Create charts for CAKE ingress stats
-                var tinLabels = ingressRows.map(function(row, index) {
-                    return getTinName(index, diffservMode);
-                });
-                
-                var sentBytes = ingressRows.map(function(row) { 
-                    return parseSizeToBytes(row[7]);
-                });
-                
-                var sentPackets = ingressRows.map(function(row) { return parseInt(row[8]); });
-                var droppedPackets = ingressRows.map(function(row) { return parseInt(row[9]); });
-                
-                result.charts.push(self.createChart(
-                    'cake-ingress-bytes',
-                    _('Ingress Bytes Sent by Tin'),
-                    sentBytes,
-                    tinLabels,
-                    chartColors
-                ));
-                
-                result.charts.push(self.createChart(
-                    'cake-ingress-packets',
-                    _('Ingress Packets Sent by Tin'),
-                    sentPackets,
-                    tinLabels,
-                    chartColors
-                ));
-                
-                result.charts.push(self.createChart(
-                    'cake-ingress-dropped',
-                    _('Ingress Dropped Packets by Tin'),
-                    droppedPackets,
-                    tinLabels,
-                    chartColors
-                ));
-            }
-        }
-        
-        return result;
+    // Bytes, packets and drops side by side
+    // items: [{ label, bytes, packets, drops }, ...]
+    createCharts: function(titles, items) {
+        var labels = items.map(function(item) { return item.label; });
+
+        return E('div', { 'class': 'cbi-section-node' }, E('div', {
+            'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;'
+        }, [ 'bytes', 'packets', 'drops' ].map(function(key, i) {
+            return this.createChart(titles[i], items.map(function(item) { return item[key]; }), labels);
+        }, this)));
     },
 
-    // Process HFSC statistics
-    processHfscStats: function(data) {
-        if (!data || (!data.egress_leaf_qdiscs && !data.ingress_leaf_qdiscs)) {
-            return { tables: [], charts: [] };
-        }
-        
-        var result = { tables: [], charts: [] };
-        var self = this;
-        
-        // Process egress leaf qdiscs
-        if (data.egress_leaf_qdiscs && data.egress_leaf_qdiscs.length > 0) {
-            var egressRows = [];
-            
-            // Process all qdiscs first and collect data
-            var classData = {};
-            
-            data.egress_leaf_qdiscs.forEach(function(qdisc) {
-                if (!qdisc.parent) return;
-                
-                var classId = qdisc.parent;
-                var classDesc = '';
-                var sortOrder = 999; // Default high value for unknown classes
-                
-                // Determine class description based on ID and skip those that don't match
-                if (classId.includes('1:11')) {
-                    classDesc = _('High Priority (Realtime)');
-                    sortOrder = 5;
-                }
-                else if (classId.includes('1:12')) {
-                    classDesc = _('Fast Non-Realtime');
-                    sortOrder = 4;
-                }
-                else if (classId.includes('1:13')) {
-                    classDesc = _('Normal');
-                    sortOrder = 3;
-                }
-                else if (classId.includes('1:14')) {
-                    classDesc = _('Low Priority');
-                    sortOrder = 2;
-                }
-                else if (classId.includes('1:15')) {
-                    classDesc = _('Bulk');
-                    sortOrder = 1;
-                }
-                else return; // Skip this qdisc if it doesn't match any of the expected classes
-                
-                classData[classId] = {
-                    classId: classId,
-                    classDesc: classDesc,
-                    sortOrder: sortOrder,
-                    bytes: qdisc.bytes || 0,
-                    packets: qdisc.packets || 0,
-                    drops: qdisc.drops || 0,
-                    overlimits: qdisc.overlimits || 0
-                };
-            });
-            
-            // Convert to array and sort based on sortOrder
-            var sortedClassData = Object.values(classData).sort(function(a, b) {
-                return a.sortOrder - b.sortOrder;
-            });
-            
-            // Create rows from sorted data
-            sortedClassData.forEach(function(item) {
-                egressRows.push([
-                    item.classId,
-                    item.classDesc,
-                    formatSize(item.bytes),
-                    item.packets,
-                    item.drops,
-                    item.overlimits
-                ]);
-            });
-            
-            // Create table for HFSC egress classes
-            result.tables.push(self.createStatsTable(
-                _('HFSC Egress Class Statistics'),
-                [_('Class ID'), _('Description'), _('Bytes'), _('Packets'), _('Drops'), _('Overlimits')],
-                egressRows
-            ));
-            
-            // Create charts for HFSC egress classes
-            var classLabels = sortedClassData.map(function(item) { return item.classDesc; });
-            var sentBytes = sortedClassData.map(function(item) { 
-                return parseSizeToBytes(formatSize(item.bytes));
-            });
-            var sentPackets = sortedClassData.map(function(item) { return item.packets; });
-            var droppedPackets = sortedClassData.map(function(item) { return item.drops; });
-            
-            result.charts.push(self.createChart(
-                'hfsc-egress-bytes',
-                _('Egress Bytes Sent by Class'),
-                sentBytes,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hfsc-egress-packets',
-                _('Egress Packets Sent by Class'),
-                sentPackets,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hfsc-egress-dropped',
-                _('Egress Dropped Packets by Class'),
-                droppedPackets,
-                classLabels,
-                chartColors
-            ));
-        }
-        
-        // Process ingress leaf qdiscs
-        if (data.ingress_leaf_qdiscs && data.ingress_leaf_qdiscs.length > 0) {
-            var ingressRows = [];
-            
-            // Process all qdiscs first and collect data
-            var classData = {};
-            
-            data.ingress_leaf_qdiscs.forEach(function(qdisc) {
-                if (!qdisc.parent) return;
-                
-                var classId = qdisc.parent;
-                var classDesc = '';
-                var sortOrder = 999; // Default high value for unknown classes
-                
-                // Determine class description based on ID and skip those that don't match
-                if (classId.includes('1:11')) {
-                    classDesc = _('High Priority (Realtime)');
-                    sortOrder = 5;
-                }
-                else if (classId.includes('1:12')) {
-                    classDesc = _('Fast Non-Realtime');
-                    sortOrder = 4;
-                }
-                else if (classId.includes('1:13')) {
-                    classDesc = _('Normal');
-                    sortOrder = 3;
-                }
-                else if (classId.includes('1:14')) {
-                    classDesc = _('Low Priority');
-                    sortOrder = 2;
-                }
-                else if (classId.includes('1:15')) {
-                    classDesc = _('Bulk');
-                    sortOrder = 1;
-                }
-                else return; // Skip this qdisc if it doesn't match any of the expected classes
-                
-                classData[classId] = {
-                    classId: classId,
-                    classDesc: classDesc,
-                    sortOrder: sortOrder,
-                    bytes: qdisc.bytes || 0,
-                    packets: qdisc.packets || 0,
-                    drops: qdisc.drops || 0,
-                    overlimits: qdisc.overlimits || 0
-                };
-            });
-            
-            // Convert to array and sort based on sortOrder
-            var sortedClassData = Object.values(classData).sort(function(a, b) {
-                return a.sortOrder - b.sortOrder;
-            });
-            
-            // Create rows from sorted data
-            sortedClassData.forEach(function(item) {
-                ingressRows.push([
-                    item.classId,
-                    item.classDesc,
-                    formatSize(item.bytes),
-                    item.packets,
-                    item.drops,
-                    item.overlimits
-                ]);
-            });
-            
-            // Create table for HFSC ingress classes
-            result.tables.push(self.createStatsTable(
-                _('HFSC Ingress Class Statistics'),
-                [_('Class ID'), _('Description'), _('Bytes'), _('Packets'), _('Drops'), _('Overlimits')],
-                ingressRows
-            ));
-            
-            // Create charts for HFSC ingress classes
-            var classLabels = sortedClassData.map(function(item) { return item.classDesc; });
-            var sentBytes = sortedClassData.map(function(item) { 
-                return parseSizeToBytes(formatSize(item.bytes));
-            });
-            var sentPackets = sortedClassData.map(function(item) { return item.packets; });
-            var droppedPackets = sortedClassData.map(function(item) { return item.drops; });
-            
-            result.charts.push(self.createChart(
-                'hfsc-ingress-bytes',
-                _('Ingress Bytes Sent by Class'),
-                sentBytes,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hfsc-ingress-packets',
-                _('Ingress Packets Sent by Class'),
-                sentPackets,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hfsc-ingress-dropped',
-                _('Ingress Dropped Packets by Class'),
-                droppedPackets,
-                classLabels,
-                chartColors
-            ));
-        }
-        
-        return result;
+    createTinTable: function(title, tins) {
+        return this.createStatsTable(title,
+            [_('Tin'), _('Threshold'), _('Target'), _('Interval'), _('Peak Delay'), _('Avg Delay'), _('Sparse Delay'), _('Bytes'), _('Packets'), _('Dropped'), _('ECN Marked')],
+            tins.map(function(tin, index) {
+                return [
+                    'Tin ' + index,
+                    // Convert threshold_rate from Byte/s to Kbit/s
+                    bytesToKbits(tin.threshold_rate) + ' Kbit/s',
+                    formatTime(tin.target_us),
+                    formatTime(tin.interval_us),
+                    // Add delay metrics (µs)
+                    formatTime(tin.peak_delay_us),
+                    formatTime(tin.avg_delay_us),
+                    formatTime(tin.base_delay_us),
+                    formatSize(tin.sent_bytes),
+                    tin.sent_packets,
+                    tin.drops,
+                    tin.ecn_mark
+                ];
+            }));
     },
 
-    // Process Hybrid statistics (HFSC + CAKE)
-    processHybridStats: function(data) {
-        if (!data || (!data.egress_leaf_qdiscs && !data.ingress_leaf_qdiscs)) {
-            return { tables: [], charts: [] };
+    // Tables and charts of one direction ('egress' or 'ingress')
+    renderDirection: function(stats, direction) {
+        var titles = getTitles(direction);
+
+        if (stats.root_qdisc === 'cake') {
+            var cake = stats['cake_' + direction] || {};
+            if (!cake.tins || !cake.tins.length)
+                return [];
+
+            return [
+                this.createTinTable(titles.cake, cake.tins),
+                this.createCharts(titles.tinCharts, cake.tins.map(function(tin, index) {
+                    return {
+                        label: getTinName(index, cake.options ? cake.options.diffserv : 'diffserv4'),
+                        bytes: tin.sent_bytes, packets: tin.sent_packets, drops: tin.drops
+                    };
+                }))
+            ];
         }
-        
-        var result = { tables: [], charts: [] };
-        var self = this;
-        
-        // Process egress hybrid statistics
-        if (data.egress_leaf_qdiscs && data.egress_leaf_qdiscs.length > 0) {
-            var egressRows = [];
-            
-            // Process all qdiscs first and collect data (hybrid only has 1:11, 1:13, 1:15)
-            var classData = {};
-            
-            data.egress_leaf_qdiscs.forEach(function(qdisc) {
-                if (!qdisc.parent) return;
-                
-                var classId = qdisc.parent;
-                var classDesc = '';
-                var queueType = '';
-                var sortOrder = 999;
-                
-                // Hybrid class mapping based on setup_hybrid() function
-                if (classId.includes('1:11')) {
-                    classDesc = _('Realtime Gaming');
-                    queueType = data.gameqdisc || 'pfifo';
-                    sortOrder = 3;
-                }
-                else if (classId.includes('1:13')) {
-                    classDesc = _('Default (CAKE)');
-                    queueType = 'cake';
-                    sortOrder = 2;
-                }
-                else if (classId.includes('1:15')) {
-                    classDesc = _('Bulk');
-                    queueType = 'fq_codel';
-                    sortOrder = 1;
-                }
-                else return; // Skip unknown classes
-                
-                classData[classId] = {
-                    classId: classId,
-                    classDesc: classDesc,
-                    queueType: queueType,
-                    sortOrder: sortOrder,
-                    bytes: qdisc.bytes || 0,
-                    packets: qdisc.packets || 0,
-                    drops: qdisc.drops || 0,
-                    overlimits: qdisc.overlimits || 0
-                };
+
+        var qdiscs = stats[direction + '_leaf_qdiscs'] || [];
+        var items = [];
+        getClasses(stats.root_qdisc, stats.gameqdisc).forEach(function(cls) {
+            qdiscs.forEach(function(qdisc) {
+                if (qdisc.parent && qdisc.parent.includes(cls[0]))
+                    items.push({
+                        id: qdisc.parent, label: cls[1], queueType: cls[2],
+                        bytes: qdisc.bytes || 0, packets: qdisc.packets || 0, drops: qdisc.drops || 0, overlimits: qdisc.overlimits || 0
+                    });
             });
-            
-            // Convert to array and sort
-            var sortedClassData = Object.values(classData).sort(function(a, b) {
-                return b.sortOrder - a.sortOrder; // Higher priority first
-            });
-            
-            // Create rows from sorted data
-            sortedClassData.forEach(function(item) {
-                egressRows.push([
-                    item.classId,
-                    item.classDesc,
-                    item.queueType,
-                    formatSize(item.bytes),
-                    item.packets,
-                    item.drops,
-                    item.overlimits
-                ]);
-            });
-            
-            // Create table for Hybrid egress classes
-            result.tables.push(self.createStatsTable(
-                _('Hybrid Egress Class Statistics'),
-                [_('Class ID'), _('Description'), _('Queue Type'), _('Bytes'), _('Packets'), _('Drops'), _('Overlimits')],
-                egressRows
-            ));
-            
-            // Create charts
-            var classLabels = sortedClassData.map(function(item) { return item.classDesc; });
-            var sentBytes = sortedClassData.map(function(item) { 
-                return parseSizeToBytes(formatSize(item.bytes));
-            });
-            var sentPackets = sortedClassData.map(function(item) { return item.packets; });
-            var droppedPackets = sortedClassData.map(function(item) { return item.drops; });
-            
-            result.charts.push(self.createChart(
-                'hybrid-egress-bytes',
-                _('Egress Bytes Sent by Class'),
-                sentBytes,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hybrid-egress-packets',
-                _('Egress Packets Sent by Class'),
-                sentPackets,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hybrid-egress-dropped',
-                _('Egress Dropped Packets by Class'),
-                droppedPackets,
-                classLabels,
-                chartColors
-            ));
-        }
-        
-        // Process ingress hybrid statistics
-        if (data.ingress_leaf_qdiscs && data.ingress_leaf_qdiscs.length > 0) {
-            var ingressRows = [];
-            
-            var classData = {};
-            
-            data.ingress_leaf_qdiscs.forEach(function(qdisc) {
-                if (!qdisc.parent) return;
-                
-                var classId = qdisc.parent;
-                var classDesc = '';
-                var queueType = '';
-                var sortOrder = 999;
-                
-                // Hybrid class mapping
-                if (classId.includes('1:11')) {
-                    classDesc = _('Realtime Gaming');
-                    queueType = data.gameqdisc || 'pfifo';
-                    sortOrder = 3;
-                }
-                else if (classId.includes('1:13')) {
-                    classDesc = _('Default (CAKE)');
-                    queueType = 'cake';
-                    sortOrder = 2;
-                }
-                else if (classId.includes('1:15')) {
-                    classDesc = _('Bulk');
-                    queueType = 'fq_codel';
-                    sortOrder = 1;
-                }
-                else return;
-                
-                classData[classId] = {
-                    classId: classId,
-                    classDesc: classDesc,
-                    queueType: queueType,
-                    sortOrder: sortOrder,
-                    bytes: qdisc.bytes || 0,
-                    packets: qdisc.packets || 0,
-                    drops: qdisc.drops || 0,
-                    overlimits: qdisc.overlimits || 0
-                };
-            });
-            
-            var sortedClassData = Object.values(classData).sort(function(a, b) {
-                return b.sortOrder - a.sortOrder;
-            });
-            
-            sortedClassData.forEach(function(item) {
-                ingressRows.push([
-                    item.classId,
-                    item.classDesc,
-                    item.queueType,
-                    formatSize(item.bytes),
-                    item.packets,
-                    item.drops,
-                    item.overlimits
-                ]);
-            });
-            
-            result.tables.push(self.createStatsTable(
-                _('Hybrid Ingress Class Statistics'),
-                [_('Class ID'), _('Description'), _('Queue Type'), _('Bytes'), _('Packets'), _('Drops'), _('Overlimits')],
-                ingressRows
-            ));
-            
-            var classLabels = sortedClassData.map(function(item) { return item.classDesc; });
-            var sentBytes = sortedClassData.map(function(item) { 
-                return parseSizeToBytes(formatSize(item.bytes));
-            });
-            var sentPackets = sortedClassData.map(function(item) { return item.packets; });
-            var droppedPackets = sortedClassData.map(function(item) { return item.drops; });
-            
-            result.charts.push(self.createChart(
-                'hybrid-ingress-bytes',
-                _('Ingress Bytes Sent by Class'),
-                sentBytes,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hybrid-ingress-packets',
-                _('Ingress Packets Sent by Class'),
-                sentPackets,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'hybrid-ingress-dropped',
-                _('Ingress Dropped Packets by Class'),
-                droppedPackets,
-                classLabels,
-                chartColors
-            ));
-        }
-        
+        });
+        if (!qdiscs.length)
+            return [];
+
+        var isHybrid = stats.root_qdisc === 'hybrid';
+        var content = [ this.createStatsTable(titles[stats.root_qdisc],
+            [ _('Class ID'), _('Description') ].concat(isHybrid ? [ _('Queue Type') ] : [], [ _('Bytes'), _('Packets'), _('Drops'), _('Overlimits') ]),
+            items.map(function(item) {
+                return [ item.id, item.label ].concat(isHybrid ? [ item.queueType ] : [], [ formatSize(item.bytes), item.packets, item.drops, item.overlimits ]);
+            })
+        ) ];
+
         // Add CAKE details for the 1:13 class if available
-        if (data.hybrid_cake_egress && Object.keys(data.hybrid_cake_egress).length > 0) {
-            var cakeEgressData = data.hybrid_cake_egress;
-            if (cakeEgressData.tins && cakeEgressData.tins.length > 0) {
-                var cakeEgressRows = [];
-                                 cakeEgressData.tins.forEach(function(tin, index) {
-                     cakeEgressRows.push([
-                         'Tin ' + index,
-                         bytesToKbits(tin.threshold_rate) + ' Kbit/s',
-                         formatTime(tin.target_us),
-                         formatTime(tin.interval_us),
-                         formatTime(tin.peak_delay_us),
-                         formatTime(tin.avg_delay_us),
-                         formatTime(tin.base_delay_us),
-                         formatSize(tin.sent_bytes),
-                         tin.sent_packets,
-                         tin.drops,
-                         tin.ecn_mark
-                     ]);
-                 });
-                 
-                 result.tables.push(self.createStatsTable(
-                     _('CAKE Statistics for Default Class (Egress)'),
-                     [_('Tin'), _('Threshold'), _('Target'), _('Interval'), _('Peak Delay'), _('Avg Delay'), _('Sparse Delay'), _('Bytes'), _('Packets'), _('Dropped'), _('ECN Marked')],
-                     cakeEgressRows
-                 ));
-            }
-        }
-        
-        if (data.hybrid_cake_ingress && Object.keys(data.hybrid_cake_ingress).length > 0) {
-            var cakeIngressData = data.hybrid_cake_ingress;
-            if (cakeIngressData.tins && cakeIngressData.tins.length > 0) {
-                var cakeIngressRows = [];
-                                 cakeIngressData.tins.forEach(function(tin, index) {
-                     cakeIngressRows.push([
-                         'Tin ' + index,
-                         bytesToKbits(tin.threshold_rate) + ' Kbit/s',
-                         formatTime(tin.target_us),
-                         formatTime(tin.interval_us),
-                         formatTime(tin.peak_delay_us),
-                         formatTime(tin.avg_delay_us),
-                         formatTime(tin.base_delay_us),
-                         formatSize(tin.sent_bytes),
-                         tin.sent_packets,
-                         tin.drops,
-                         tin.ecn_mark
-                     ]);
-                 });
-                 
-                 result.tables.push(self.createStatsTable(
-                     _('CAKE Statistics for Default Class (Ingress)'),
-                     [_('Tin'), _('Threshold'), _('Target'), _('Interval'), _('Peak Delay'), _('Avg Delay'), _('Sparse Delay'), _('Bytes'), _('Packets'), _('Dropped'), _('ECN Marked')],
-                     cakeIngressRows
-                 ));
-            }
-        }
-        
-        return result;
+        var defaultClass = stats['hybrid_cake_' + direction];
+        if (isHybrid && defaultClass && defaultClass.tins && defaultClass.tins.length)
+            content.push(this.createTinTable(titles.defaultClass, defaultClass.tins));
+
+        content.push(this.createCharts(titles.classCharts, items));
+        return content;
     },
 
-    // Process HTB statistics
-    processHtbStats: function(data) {
-        if (!data || (!data.egress_leaf_qdiscs && !data.ingress_leaf_qdiscs)) {
-            return { tables: [], charts: [] };
-        }
-        
-        var result = { tables: [], charts: [] };
-        var self = this;
-        
-        // Process egress HTB statistics
-        if (data.egress_leaf_qdiscs && data.egress_leaf_qdiscs.length > 0) {
-            var egressRows = [];
-            
-            // Process all qdiscs first and collect data
-            var classData = {};
-            
-            data.egress_leaf_qdiscs.forEach(function(qdisc) {
-                if (!qdisc.parent) return;
-                
-                var classId = qdisc.parent;
-                var classDesc = '';
-                var sortOrder = 999; // Default high value for unknown classes
-                
-                // Determine class description based on ID and skip those that don't match
-                if (classId.includes('1:11')) {
-                    classDesc = _('Priority');
-                    sortOrder = 3;
-                }
-                else if (classId.includes('1:13')) {
-                    classDesc = _('Best Effort');
-                    sortOrder = 2;
-                }
-                else if (classId.includes('1:15')) {
-                    classDesc = _('Background');
-                    sortOrder = 1;
-                }
-                else return; // Skip this qdisc if it doesn't match any of the expected classes
-                
-                classData[classId] = {
-                    classId: classId,
-                    classDesc: classDesc,
-                    sortOrder: sortOrder,
-                    bytes: qdisc.bytes || 0,
-                    packets: qdisc.packets || 0,
-                    drops: qdisc.drops || 0,
-                    overlimits: qdisc.overlimits || 0
-                };
-            });
-            
-            // Convert to array and sort based on sortOrder
-            var sortedClassData = Object.values(classData).sort(function(a, b) {
-                return b.sortOrder - a.sortOrder; // Higher priority first
-            });
-            
-            // Create rows from sorted data
-            sortedClassData.forEach(function(item) {
-                egressRows.push([
-                    item.classId,
-                    item.classDesc,
-                    formatSize(item.bytes),
-                    item.packets,
-                    item.drops,
-                    item.overlimits
-                ]);
-            });
-            
-            // Create table for HTB egress classes
-            result.tables.push(self.createStatsTable(
-                _('HTB Egress Class Statistics'),
-                [_('Class ID'), _('Description'), _('Bytes'), _('Packets'), _('Drops'), _('Overlimits')],
-                egressRows
-            ));
-            
-            // Create charts for HTB egress classes
-            var classLabels = sortedClassData.map(function(item) { return item.classDesc; });
-            var sentBytes = sortedClassData.map(function(item) { 
-                return parseSizeToBytes(formatSize(item.bytes));
-            });
-            var sentPackets = sortedClassData.map(function(item) { return item.packets; });
-            var droppedPackets = sortedClassData.map(function(item) { return item.drops; });
-            
-            result.charts.push(self.createChart(
-                'htb-egress-bytes',
-                _('Egress Bytes Sent by Class'),
-                sentBytes,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'htb-egress-packets',
-                _('Egress Packets Sent by Class'),
-                sentPackets,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'htb-egress-dropped',
-                _('Egress Dropped Packets by Class'),
-                droppedPackets,
-                classLabels,
-                chartColors
-            ));
-        }
-        
-        // Process ingress HTB statistics
-        if (data.ingress_leaf_qdiscs && data.ingress_leaf_qdiscs.length > 0) {
-            var ingressRows = [];
-            
-            var classData = {};
-            
-            data.ingress_leaf_qdiscs.forEach(function(qdisc) {
-                if (!qdisc.parent) return;
-                
-                var classId = qdisc.parent;
-                var classDesc = '';
-                var sortOrder = 999;
-                
-                if (classId.includes('1:11')) {
-                    classDesc = _('Priority');
-                    sortOrder = 3;
-                }
-                else if (classId.includes('1:13')) {
-                    classDesc = _('Best Effort');
-                    sortOrder = 2;
-                }
-                else if (classId.includes('1:15')) {
-                    classDesc = _('Background');
-                    sortOrder = 1;
-                }
-                else return;
-                
-                classData[classId] = {
-                    classId: classId,
-                    classDesc: classDesc,
-                    sortOrder: sortOrder,
-                    bytes: qdisc.bytes || 0,
-                    packets: qdisc.packets || 0,
-                    drops: qdisc.drops || 0,
-                    overlimits: qdisc.overlimits || 0
-                };
-            });
-            
-            var sortedClassData = Object.values(classData).sort(function(a, b) {
-                return b.sortOrder - a.sortOrder;
-            });
-            
-            sortedClassData.forEach(function(item) {
-                ingressRows.push([
-                    item.classId,
-                    item.classDesc,
-                    formatSize(item.bytes),
-                    item.packets,
-                    item.drops,
-                    item.overlimits
-                ]);
-            });
-            
-            result.tables.push(self.createStatsTable(
-                _('HTB Ingress Class Statistics'),
-                [_('Class ID'), _('Description'), _('Bytes'), _('Packets'), _('Drops'), _('Overlimits')],
-                ingressRows
-            ));
-            
-            var classLabels = sortedClassData.map(function(item) { return item.classDesc; });
-            var sentBytes = sortedClassData.map(function(item) { 
-                return parseSizeToBytes(formatSize(item.bytes));
-            });
-            var sentPackets = sortedClassData.map(function(item) { return item.packets; });
-            var droppedPackets = sortedClassData.map(function(item) { return item.drops; });
-            
-            result.charts.push(self.createChart(
-                'htb-ingress-bytes',
-                _('Ingress Bytes Sent by Class'),
-                sentBytes,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'htb-ingress-packets',
-                _('Ingress Packets Sent by Class'),
-                sentPackets,
-                classLabels,
-                chartColors
-            ));
-            
-            result.charts.push(self.createChart(
-                'htb-ingress-dropped',
-                _('Ingress Dropped Packets by Class'),
-                droppedPackets,
-                classLabels,
-                chartColors
-            ));
-        }
-        
-        return result;
-    },
-
-    render: function(data) {
+    // Creates the parts of the page that stay, refresh() fills them
+    render: function() {
         var view = this;
-        var qosStats = data[0];
-        var historicalStats = data[1];
-        var rrdData = data[2];
-        var autorateStats = data[3];
-        
-        view.lastData = qosStats;
-        if (autorateStats && autorateStats.autorate_enabled) view.autorateData = autorateStats;
-        
-        // Create a separate container for settings to prevent it from being refreshed
-        var mainContainer;
-        var existingContainer = document.querySelector('.cbi-map-statistics');
-        var existingSettings = document.querySelector('.qosmate-settings-section');
-        
-        if (!existingContainer) {
-            // First time render, create the full layout
-            mainContainer = E('div', { 'class': 'cbi-map cbi-map-statistics' });
-            
-            // Create settings section that will remain stable across refreshes
-            var settingsSection = E('div', { 'class': 'cbi-section qosmate-settings-section', 'style': 'margin-bottom: 5px;' });
-            
-            // Create header for settings
-            var settingsHeader = E('h3', {}, _('QoSmate Settings'));
-            settingsSection.appendChild(settingsHeader);
-            
-            // Create completely custom styling independent of themes
-            var refreshRow = E('div', { 'style': 'margin-top: 0.5em; margin-left: 0.25em;' });
-            
-            // Directly inline elements without any theme classes
-            refreshRow.appendChild(E('span', {}, _('Refresh Interval')));
-            refreshRow.appendChild(document.createTextNode(' '));
-            
-            // Clean select with no special styling
-            var pollSelect = E('select', { 
-                'id': 'poll-interval',
-                'change': function(ev) {
-                    var newInterval = parseInt(ev.target.value, 10);
-                    
-                    if (view.pollHandler) {
-                        poll.remove(view.pollHandler);
-                    }
-                    
-                    view.pollInterval = newInterval;
-                    view.pollHandler = view.createPollFunction();
-                    poll.add(view.pollHandler, view.pollInterval);
-                }
-            });
-            
-            [2, 5, 10, 15, 30, 60].forEach(function(seconds) {
-                var option = E('option', { 'value': seconds }, seconds + ' ' + _('seconds'));
-                if (parseInt(view.pollInterval, 10) === seconds) {
-                    option.selected = true;
-                }
-                pollSelect.appendChild(option);
-            });
-            
-            refreshRow.appendChild(pollSelect);
-            settingsSection.appendChild(refreshRow);
-            
-            mainContainer.appendChild(settingsSection);
-            
-            // Create content container that will be refreshed
-            var contentContainer = E('div', { 'class': 'qosmate-content-container' });
-            mainContainer.appendChild(contentContainer);
-            
-            // Create persistent autorate container (survives poll rebuilds)
-            var autorateContainer = E('div', { 'class': 'qosmate-autorate-container', 'style': 'display: none;' });
-            
-            // Status panel
-            autorateContainer.appendChild(E('div', { 'class': 'cbi-section autorate-status-panel', 'style': 'margin-bottom: 5px;' }));
-            
-            // Time range selector
-            var timeRangeRow = E('div', { 'style': 'margin: 0.5em 0 0.8em 0.25em;' });
-            timeRangeRow.appendChild(E('span', {}, _('Time Range') + ' '));
-            var flashEnabled = uci.get('qosmate', 'autorate', 'flash_history') === '1';
-            var rangeSelect = E('select', {
+
+        view.pollHandler = L.bind(view.refresh, view);
+
+        // Clean select with no special styling
+        var pollSelect = E('select', {
+            'id': 'poll-interval',
+            'change': function(ev) {
+                poll.remove(view.pollHandler);
+                view.pollInterval = parseInt(ev.target.value, 10);
+                poll.add(view.pollHandler, view.pollInterval);
+            }
+        }, [2, 5, 10, 15, 30, 60].map(function(seconds) {
+            return E('option', { 'value': seconds, 'selected': seconds === view.pollInterval ? '' : null }, seconds + ' ' + _('seconds'));
+        }));
+
+        var settingsSection = E('div', { 'class': 'cbi-section qosmate-settings-section', 'style': 'margin-bottom: 5px;' }, [
+            E('h3', {}, _('QoSmate Settings')),
+            E('div', { 'style': 'margin-top: 0.5em; margin-left: 0.25em;' }, [
+                E('span', {}, _('Refresh Interval')),
+                ' ',
+                pollSelect
+            ])
+        ]);
+
+        // Time range selector
+        var flashEnabled = uci.get('qosmate', 'autorate', 'flash_history') === '1';
+        var ranges = [['60m', '60 ' + _('minutes')]].concat(flashEnabled ? [
+            ['6h', '6 ' + _('hours')], ['24h', '24 ' + _('hours')],
+            ['7d', '7 ' + _('days')], ['30d', '30 ' + _('days')]
+        ] : []);
+        var timeRangeRow = E('div', { 'style': 'margin: 0.5em 0 0.8em 0.25em;' }, [
+            E('span', {}, _('Time Range') + ' '),
+            E('select', {
                 'class': 'autorate-time-range',
                 'disabled': !flashEnabled ? '' : null,
                 'change': function(ev) {
                     view.autorateTimeRange = ev.target.value;
-                    if (view.autorateData) view.updateAutorateUI(view.autorateData);
+                    view.refresh();
                 }
-            });
-            [['60m', '60 ' + _('minutes')]].concat(flashEnabled ? [
-                ['6h', '6 ' + _('hours')], ['24h', '24 ' + _('hours')],
-                ['7d', '7 ' + _('days')], ['30d', '30 ' + _('days')]
-            ] : []).forEach(function(opt) {
-                var o = E('option', { 'value': opt[0] }, opt[1]);
-                if (opt[0] === view.autorateTimeRange) o.selected = true;
-                rangeSelect.appendChild(o);
-            });
-            timeRangeRow.appendChild(rangeSelect);
-            
-            // Flash history toggle
-            var flashCb = E('input', {
-                'type': 'checkbox',
-                'id': 'autorate-flash-history',
-                'checked': flashEnabled ? '' : null,
-                'style': 'position: relative; top: -0.15rem; margin-right: 4px;',
-                'change': function(ev) {
-                    var enabled = ev.target.checked;
-                    var val = enabled ? '1' : '0';
-                    // Apply UCI change immediately (same pattern as connections.js)
-                    uci.load('qosmate').then(function() {
-                        uci.set('qosmate', 'autorate', 'flash_history', val);
-                        return uci.save();
-                    }).then(function() {
-                        return uci.apply();
-                    }).then(function() {
-                        uci.unload('qosmate');
-                        return uci.load('qosmate');
-                    });
-                    // Update dropdown immediately without waiting for apply
-                    var sel = document.querySelector('.autorate-time-range');
-                    if (sel) {
-                        view.autorateTimeRange = '60m';
-                        sel.value = '60m';
-                        while (sel.options.length > 1) sel.remove(1);
-                        if (enabled) {
-                            [['6h', '6 ' + _('hours')], ['24h', '24 ' + _('hours')],
-                             ['7d', '7 ' + _('days')], ['30d', '30 ' + _('days')]].forEach(function(opt) {
-                                sel.appendChild(E('option', { 'value': opt[0] }, opt[1]));
-                            });
-                            sel.disabled = false;
-                        } else {
-                            sel.disabled = true;
-                        }
-                    }
-                }
-            });
-            var flashLabel = E('label', {
-                'for': 'autorate-flash-history',
-                'style': 'margin-left: 1.5em; font-size: 12px; cursor: pointer;'
-            }, [ flashCb, ' ' + _('Enable long-term history') ]);
-            timeRangeRow.appendChild(flashLabel);
-            
-            autorateContainer.appendChild(timeRangeRow);
-            
+            }, ranges.map(function(opt) {
+                return E('option', { 'value': opt[0], 'selected': opt[0] === view.autorateTimeRange ? '' : null }, opt[1]);
+            }))
+        ]);
+        if (!flashEnabled)
+            timeRangeRow.appendChild(E('span', { 'style': 'margin-left: 1.5em; font-size: 12px; color: #888;' },
+                _('Long-term history is off. It can be enabled in the Advanced tab.')));
+
+        var chartSection = E('div', { 'class': 'cbi-section', 'style': 'padding: 5px 0;' }, [
+            [ 'latency', _('Latency') ], [ 'ul', _('Upload Bandwidth') ], [ 'dl', _('Download Bandwidth') ]
+        ].map(function(chart) {
+            return E('div', { 'style': 'margin-bottom: 15px;' }, [
+                E('h3', { 'style': 'margin-bottom: 0.3em;' }, chart[1]),
+                E('div', { 'class': 'autorate-' + chart[0] + '-legend', 'style': 'margin-bottom: 0.4em; font-size: 11px;' }),
+                E('canvas', { 'class': 'autorate-' + chart[0] + '-canvas', 'style': 'width: 100%; height: 220px; display: block;' })
+            ]);
+        }));
+
+        // Persistent autorate container (survives poll rebuilds)
+        var autorateContainer = E('div', { 'class': 'qosmate-autorate-container', 'style': 'display: none;' }, [
+            // Status panel
+            E('div', { 'class': 'cbi-section autorate-status-panel', 'style': 'margin-bottom: 5px;' }),
+            timeRangeRow,
             // Data availability info hint (hidden by default)
-            autorateContainer.appendChild(E('div', {
+            E('div', {
                 'class': 'autorate-data-info',
                 'style': 'display: none; margin: 0 0.25em 0.5em; padding: 0.4em 0.6em; font-size: 12px; color: #888; font-style: italic;'
-            }));
-            
-            // Chart sections
-            var chartSection = E('div', { 'class': 'cbi-section', 'style': 'padding: 5px 0;' });
-            
-            var latencyWrap = E('div', { 'style': 'margin-bottom: 15px;' });
-            latencyWrap.appendChild(E('h3', { 'style': 'margin-bottom: 0.3em;' }, _('Latency')));
-            latencyWrap.appendChild(E('div', { 'class': 'autorate-latency-legend', 'style': 'margin-bottom: 0.4em; font-size: 11px;' }));
-            latencyWrap.appendChild(E('canvas', { 'class': 'autorate-latency-canvas', 'style': 'width: 100%; height: 220px; display: block;' }));
-            chartSection.appendChild(latencyWrap);
-            
-            var ulWrap = E('div', { 'style': 'margin-bottom: 15px;' });
-            ulWrap.appendChild(E('h3', { 'style': 'margin-bottom: 0.3em;' }, _('Upload Bandwidth')));
-            ulWrap.appendChild(E('div', { 'class': 'autorate-ul-legend', 'style': 'margin-bottom: 0.4em; font-size: 11px;' }));
-            ulWrap.appendChild(E('canvas', { 'class': 'autorate-ul-canvas', 'style': 'width: 100%; height: 220px; display: block;' }));
-            chartSection.appendChild(ulWrap);
-            
-            var dlWrap = E('div', { 'style': 'margin-bottom: 15px;' });
-            dlWrap.appendChild(E('h3', { 'style': 'margin-bottom: 0.3em;' }, _('Download Bandwidth')));
-            dlWrap.appendChild(E('div', { 'class': 'autorate-dl-legend', 'style': 'margin-bottom: 0.4em; font-size: 11px;' }));
-            dlWrap.appendChild(E('canvas', { 'class': 'autorate-dl-canvas', 'style': 'width: 100%; height: 220px; display: block;' }));
-            chartSection.appendChild(dlWrap);
-            
-            autorateContainer.appendChild(chartSection);
-            mainContainer.appendChild(autorateContainer);
-            
-            // Setup initial polling using LuCI poll API
-            if (!view.pollHandler) {
-                view.pollHandler = view.createPollFunction();
-                poll.add(view.pollHandler, view.pollInterval);
-            }
-        } else {
-            // Re-use the existing container during subsequent renders
-            mainContainer = existingContainer;
-        }
-        
-        return mainContainer;
+            }),
+            chartSection
+        ]);
+
+        // The first run of the poll follows at once and fills the page
+        poll.add(view.pollHandler, view.pollInterval);
+
+        return E('div', { 'class': 'cbi-map cbi-map-statistics' }, [
+            settingsSection,
+            E('div', { 'class': 'qosmate-content-container' }, E('div', { 'class': 'spinning' }, _('Loading…'))),
+            autorateContainer
+        ]);
     },
-    
-    // New method to update only the content part of the page
+
+    // Rebuilds the content part of the page
     updateContent: function(data) {
         var view = this;
         var qosStats = data[0];
-        var historicalStats = data[1];
-        var rrdData = data[2];
-        var autorateStats = data[3];
-        
-        // Update autorate charts (persistent container, not rebuilt)
+        var autorateStats = data[1];
         var autorateEnabled = autorateStats && autorateStats.autorate_enabled;
-        if (autorateEnabled) {
-            view.autorateData = autorateStats;
-            view.updateAutorateUI(autorateStats);
-        } else {
-            // Hide autorate container if autorate was disabled
-            var arContainer = document.querySelector('.qosmate-autorate-container');
-            if (arContainer) arContainer.style.display = 'none';
-        }
-        
-        // Save the active tab index before refreshing content
-        var activeTab = document.querySelector('.cbi-tab.cbi-tab-active');
-        if (activeTab) {
-            view.activeTabIndex = parseInt(activeTab.getAttribute('data-tab-index') || 0, 10);
-        }
-        
-        // Get the content container
+        var autorateContainer = document.querySelector('.qosmate-autorate-container');
         var contentContainer = document.querySelector('.qosmate-content-container');
         if (!contentContainer) return;
-        
-        // Clear the current content
-        dom.content(contentContainer, '');
-        
-        // Add general info section
-        if (qosStats) {
-            // Create a standard section
-            var generalInfo = E('div', { 'class': 'cbi-section', 'style': 'margin-bottom: 5px;' });
-            
-            // Create header for general info
-            var headerSection = E('h3', { 'style': 'margin-bottom: 0.5em;' }, _('General Information'));
-            generalInfo.appendChild(headerSection);
-            
-            // Create completely custom container for info using flexbox for horizontal layout
-            var infoContainer = E('div', { 'style': 'display: flex; flex-wrap: wrap; margin-left: 0.25em;' });
-            
-            // Create simple layout items that will display horizontally
-            if (qosStats.root_qdisc) {
-                var row = E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em;' });
-                row.appendChild(E('span', { 'style': 'font-weight: bold;' }, _('Root Queueing Discipline:')));
-                row.appendChild(document.createTextNode(' '));
-                row.appendChild(E('span', {}, qosStats.root_qdisc || '-'));
-                infoContainer.appendChild(row);
-            }
-            
-            if (qosStats.wan_interface) {
-                var row = E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em;' });
-                row.appendChild(E('span', { 'style': 'font-weight: bold;' }, _('WAN Interface:')));
-                row.appendChild(document.createTextNode(' '));
-                row.appendChild(E('span', {}, qosStats.wan_interface || '-'));
-                infoContainer.appendChild(row);
-            }
-            
-            // A rate of 0 disables that direction, so one of the tabs stays empty on purpose
-            var statsUpRate = parseInt(uci.get('qosmate', 'settings', 'UPRATE') || '0');
-            var statsDownRate = parseInt(uci.get('qosmate', 'settings', 'DOWNRATE') || '0');
-            if (statsUpRate === 0 || statsDownRate === 0) {
-                var dirText = statsUpRate === 0 && statsDownRate === 0
-                    ? _('disabled in both directions (both rates are 0)')
-                    : (statsDownRate === 0 ? _('egress only (DOWNRATE=0, no ingress statistics)')
-                                           : _('ingress only (UPRATE=0, no egress statistics)'));
-                var row = E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em; color: orange;' });
-                row.appendChild(E('span', { 'style': 'font-weight: bold;' }, _('Shaping:')));
-                row.appendChild(document.createTextNode(' '));
-                row.appendChild(E('span', {}, dirText));
-                infoContainer.appendChild(row);
-            }
-            
-            // Add CAKE-specific or HFSC-specific info
-            if (qosStats.root_qdisc === 'cake') {
-                if (qosStats.priority_queue_ingress) {
-                    var row = E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em;' });
-                    row.appendChild(E('span', { 'style': 'font-weight: bold;' }, _('Priority Queue Type (Ingress):')));
-                    row.appendChild(document.createTextNode(' '));
-                    row.appendChild(E('span', {}, qosStats.priority_queue_ingress || '-'));
-                    infoContainer.appendChild(row);
-                }
-                
-                if (qosStats.priority_queue_egress) {
-                    var row = E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em;' });
-                    row.appendChild(E('span', { 'style': 'font-weight: bold;' }, _('Priority Queue Type (Egress):')));
-                    row.appendChild(document.createTextNode(' '));
-                    row.appendChild(E('span', {}, qosStats.priority_queue_egress || '-'));
-                    infoContainer.appendChild(row);
-                }
-            } else if (qosStats.root_qdisc === 'hfsc' || qosStats.root_qdisc === 'hybrid') {
-                if (qosStats.gameqdisc) {
-                    var row = E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em;' });
-                    row.appendChild(E('span', { 'style': 'font-weight: bold;' }, _('Game Queue Discipline:')));
-                    row.appendChild(document.createTextNode(' '));
-                    row.appendChild(E('span', {}, qosStats.gameqdisc || '-'));
-                    infoContainer.appendChild(row);
-                }
-            }
-            
-            generalInfo.appendChild(infoContainer);
-            contentContainer.appendChild(generalInfo);
-            
-            // Create tabbed interface
-            var tabsContainer = E('div', { 'class': 'cbi-section', 'style': 'padding: 0; margin-bottom: 5px;' });
-            var tabNames = [_('Egress (Upload)'), _('Ingress (Download)')];
-            var autorateTabIndex = -1;
-            if (autorateEnabled) {
-                autorateTabIndex = tabNames.length;
-                tabNames.push(_('Autorate'));
-            }
-            // Reset to first tab if saved index is out of range (e.g. autorate was disabled)
-            if (view.activeTabIndex >= tabNames.length) view.activeTabIndex = 0;
-            var tabContents = [
-                E('div', { 'style': 'padding: 5px 0;' }), 
-                E('div', { 'style': 'padding: 5px 0; display: none;' })
-            ];
-            
-            // Reference to persistent autorate container
-            var autorateContainer = document.querySelector('.qosmate-autorate-container');
-            
-            // Add tab buttons container
-            var tabButtons = E('ul', { 'class': 'cbi-tabmenu', 'style': 'margin-left: 0; padding-left: 1px;' });
-            
-            tabNames.forEach(function(name, index) {
-                var isActive = index === view.activeTabIndex;
-                var button = E('li', { 'class': isActive ? 'cbi-tab' : 'cbi-tab-disabled' }, [
-                    E('a', {
-                        'href': '#',
-                        'data-tab-index': index,
-                        'click': function(ev) {
-                            ev.preventDefault();
-                            
-                            // Store the active tab index
-                            view.activeTabIndex = parseInt(ev.target.getAttribute('data-tab-index') || ev.target.parentNode.getAttribute('data-tab-index'));
-                            
-                            // Update tab button styles
-                            tabButtons.querySelectorAll('li').forEach(function(tab, i) {
-                                if (i === view.activeTabIndex) {
-                                    tab.className = 'cbi-tab';
-                                } else {
-                                    tab.className = 'cbi-tab-disabled';
-                                }
-                            });
-                            
-                            // Show corresponding tab content and hide others
-                            var isAutorate = autorateTabIndex >= 0 && view.activeTabIndex === autorateTabIndex;
-                            tabContents.forEach(function(content, i) {
-                                content.style.display = (!isAutorate && i === view.activeTabIndex) ? 'block' : 'none';
-                            });
-                            if (autorateContainer) {
-                                autorateContainer.style.display = isAutorate ? 'block' : 'none';
-                                if (isAutorate && view.autorateData) view.updateAutorateUI(view.autorateData);
-                            }
-                        }
-                    }, name)
-                ]);
-                
-                tabButtons.appendChild(button);
-            });
-            
-            // Set initial display state based on the active tab index
-            var isAutorateActive = autorateTabIndex >= 0 && view.activeTabIndex === autorateTabIndex;
-            tabContents.forEach(function(content, i) {
-                content.style.display = (!isAutorateActive && i === view.activeTabIndex) ? 'block' : 'none';
-            });
-            if (autorateContainer) {
-                autorateContainer.style.display = isAutorateActive ? 'block' : 'none';
-            }
-            
-            tabsContainer.appendChild(tabButtons);
-            
-            // Process and display statistics based on root qdisc
-            if (qosStats.root_qdisc === 'cake') {
-                var cakeResults = this.processCakeStats(qosStats);
-                
-                // Process and display tables in appropriate tabs
-                if (cakeResults.tables.length > 0) {
-                    // Find correct indices for egress and ingress tables
-                    var egressTable = null;
-                    var ingressTable = null;
-                    
-                    // Find the egress and ingress tables by looking at their titles
-                    for (var i = 0; i < cakeResults.tables.length; i++) {
-                        var titleElement = cakeResults.tables[i].querySelector('h3, .table-title');
-                        if (titleElement) {
-                            var title = titleElement.textContent || titleElement.innerText;
-                            if (isEgressHeading(title)) {
-                                egressTable = cakeResults.tables[i];
-                            } else if (isIngressHeading(title)) {
-                                ingressTable = cakeResults.tables[i];
-                            }
-                        }
-                    }
-                    
-                    // Egress table section
-                    if (egressTable) {
-                        tabContents[0].appendChild(egressTable);
-                    }
-                    
-                    // Ingress table section
-                    if (ingressTable) {
-                        tabContents[1].appendChild(ingressTable);
-                    }
-                    
-                    // Process charts
-                    if (cakeResults.charts.length > 0) {
-                        var egressCharts = [];
-                        var ingressCharts = [];
-                        
-                        // Categorize charts as egress or ingress based on their titles
-                        for (var i = 0; i < cakeResults.charts.length; i++) {
-                            var chartTitle = cakeResults.charts[i].querySelector('h3');
-                            var titleText = chartTitle ? (chartTitle.textContent || chartTitle.innerText) : '';
-                            
-                            if (isEgressHeading(titleText)) {
-                                egressCharts.push(cakeResults.charts[i]);
-                            } else if (isIngressHeading(titleText)) {
-                                ingressCharts.push(cakeResults.charts[i]);
-                            }
-                        }
-                        
-                        // Create egress charts section
-                        if (egressCharts.length > 0) {
-                            var egressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var egressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            egressCharts.forEach(function(chart) {
-                                egressGrid.appendChild(chart);
-                            });
-                            
-                            egressChartsContainer.appendChild(egressGrid);
-                            tabContents[0].appendChild(egressChartsContainer);
-                        }
-                        
-                        // Create ingress charts section
-                        if (ingressCharts.length > 0) {
-                            var ingressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var ingressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            ingressCharts.forEach(function(chart) {
-                                ingressGrid.appendChild(chart);
-                            });
-                            
-                            ingressChartsContainer.appendChild(ingressGrid);
-                            tabContents[1].appendChild(ingressChartsContainer);
-                        }
-                    }
-                }
-            } else if (qosStats.root_qdisc === 'hfsc') {
-                var hfscResults = this.processHfscStats(qosStats);
-                
-                // Process and display tables in appropriate tabs
-                if (hfscResults.tables.length > 0) {
-                    // Find correct indices for egress and ingress tables
-                    var egressTable = null;
-                    var ingressTable = null;
-                    
-                    // Find the egress and ingress tables by looking at their titles
-                    for (var i = 0; i < hfscResults.tables.length; i++) {
-                        var titleElement = hfscResults.tables[i].querySelector('h3, .table-title');
-                        if (titleElement) {
-                            var title = titleElement.textContent || titleElement.innerText;
-                            if (isEgressHeading(title)) {
-                                egressTable = hfscResults.tables[i];
-                            } else if (isIngressHeading(title)) {
-                                ingressTable = hfscResults.tables[i];
-                            }
-                        }
-                    }
-                    
-                    // Egress table section
-                    if (egressTable) {
-                        tabContents[0].appendChild(egressTable);
-                    }
-                    
-                    // Ingress table section
-                    if (ingressTable) {
-                        tabContents[1].appendChild(ingressTable);
-                    }
-                    
-                    // Process charts
-                    if (hfscResults.charts.length > 0) {
-                        var egressCharts = [];
-                        var ingressCharts = [];
-                        
-                        // Categorize charts as egress or ingress based on their titles
-                        for (var i = 0; i < hfscResults.charts.length; i++) {
-                            var chartTitle = hfscResults.charts[i].querySelector('h3');
-                            var titleText = chartTitle ? (chartTitle.textContent || chartTitle.innerText) : '';
-                            
-                            if (isEgressHeading(titleText)) {
-                                egressCharts.push(hfscResults.charts[i]);
-                            } else if (isIngressHeading(titleText)) {
-                                ingressCharts.push(hfscResults.charts[i]);
-                            }
-                        }
-                        
-                        // Create egress charts section
-                        if (egressCharts.length > 0) {
-                            var egressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var egressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            egressCharts.forEach(function(chart) {
-                                egressGrid.appendChild(chart);
-                            });
-                            
-                            egressChartsContainer.appendChild(egressGrid);
-                            tabContents[0].appendChild(egressChartsContainer);
-                        }
-                        
-                        // Create ingress charts section
-                        if (ingressCharts.length > 0) {
-                            var ingressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var ingressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            ingressCharts.forEach(function(chart) {
-                                ingressGrid.appendChild(chart);
-                            });
-                            
-                            ingressChartsContainer.appendChild(ingressGrid);
-                            tabContents[1].appendChild(ingressChartsContainer);
-                        }
-                    }
-                }
-            } else if (qosStats.root_qdisc === 'hybrid') {
-                var hybridResults = this.processHybridStats(qosStats);
-                
-                // Process and display tables in appropriate tabs
-                if (hybridResults.tables.length > 0) {
-                    // Separate tables by type
-                    var egressClassTable = null;
-                    var ingressClassTable = null;
-                    var cakeEgressTable = null;
-                    var cakeIngressTable = null;
-                    
-                    // Categorize tables by their titles
-                    for (var i = 0; i < hybridResults.tables.length; i++) {
-                        var titleElement = hybridResults.tables[i].querySelector('h3, .table-title');
-                        if (titleElement) {
-                            var title = titleElement.textContent || titleElement.innerText;
-                            if (title === _('Hybrid Egress Class Statistics')) {
-                                egressClassTable = hybridResults.tables[i];
-                            } else if (title === _('Hybrid Ingress Class Statistics')) {
-                                ingressClassTable = hybridResults.tables[i];
-                            } else if (title === _('CAKE Statistics for Default Class (Egress)')) {
-                                cakeEgressTable = hybridResults.tables[i];
-                            } else if (title === _('CAKE Statistics for Default Class (Ingress)')) {
-                                cakeIngressTable = hybridResults.tables[i];
-                            }
-                        }
-                    }
-                    
-                    // Add tables to appropriate tabs
-                    if (egressClassTable) {
-                        tabContents[0].appendChild(egressClassTable);
-                    }
-                    if (cakeEgressTable) {
-                        tabContents[0].appendChild(cakeEgressTable);
-                    }
-                    
-                    if (ingressClassTable) {
-                        tabContents[1].appendChild(ingressClassTable);
-                    }
-                    if (cakeIngressTable) {
-                        tabContents[1].appendChild(cakeIngressTable);
-                    }
-                    
-                    // Process charts
-                    if (hybridResults.charts.length > 0) {
-                        var egressCharts = [];
-                        var ingressCharts = [];
-                        
-                        // Categorize charts as egress or ingress based on their titles
-                        for (var i = 0; i < hybridResults.charts.length; i++) {
-                            var chartTitle = hybridResults.charts[i].querySelector('h3');
-                            var titleText = chartTitle ? (chartTitle.textContent || chartTitle.innerText) : '';
-                            
-                            if (isEgressHeading(titleText)) {
-                                egressCharts.push(hybridResults.charts[i]);
-                            } else if (isIngressHeading(titleText)) {
-                                ingressCharts.push(hybridResults.charts[i]);
-                            }
-                        }
-                        
-                        // Create egress charts section
-                        if (egressCharts.length > 0) {
-                            var egressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var egressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            egressCharts.forEach(function(chart) {
-                                egressGrid.appendChild(chart);
-                            });
-                            
-                            egressChartsContainer.appendChild(egressGrid);
-                            tabContents[0].appendChild(egressChartsContainer);
-                        }
-                        
-                        // Create ingress charts section
-                        if (ingressCharts.length > 0) {
-                            var ingressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var ingressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            ingressCharts.forEach(function(chart) {
-                                ingressGrid.appendChild(chart);
-                            });
-                            
-                            ingressChartsContainer.appendChild(ingressGrid);
-                            tabContents[1].appendChild(ingressChartsContainer);
-                        }
-                    }
-                }
-            } else if (qosStats.root_qdisc === 'htb') {
-                var htbResults = this.processHtbStats(qosStats);
-                
-                // Process and display tables in appropriate tabs
-                if (htbResults.tables.length > 0) {
-                    // Separate tables by type
-                    var egressClassTable = null;
-                    var ingressClassTable = null;
-                    
-                    // Categorize tables by their titles
-                    for (var i = 0; i < htbResults.tables.length; i++) {
-                        var titleElement = htbResults.tables[i].querySelector('h3, .table-title');
-                        if (titleElement) {
-                            var title = titleElement.textContent || titleElement.innerText;
-                            if (title === _('HTB Egress Class Statistics')) {
-                                egressClassTable = htbResults.tables[i];
-                            } else if (title === _('HTB Ingress Class Statistics')) {
-                                ingressClassTable = htbResults.tables[i];
-                            }
-                        }
-                    }
-                    
-                    // Add tables to appropriate tabs
-                    if (egressClassTable) {
-                        tabContents[0].appendChild(egressClassTable);
-                    }
-                    if (ingressClassTable) {
-                        tabContents[1].appendChild(ingressClassTable);
-                    }
-                    
-                    // Process charts
-                    if (htbResults.charts.length > 0) {
-                        var egressCharts = [];
-                        var ingressCharts = [];
-                        
-                        // Categorize charts as egress or ingress based on their titles
-                        for (var i = 0; i < htbResults.charts.length; i++) {
-                            var chartTitle = htbResults.charts[i].querySelector('h3');
-                            var titleText = chartTitle ? (chartTitle.textContent || chartTitle.innerText) : '';
-                            
-                            if (isEgressHeading(titleText)) {
-                                egressCharts.push(htbResults.charts[i]);
-                            } else if (isIngressHeading(titleText)) {
-                                ingressCharts.push(htbResults.charts[i]);
-                            }
-                        }
-                        
-                        // Create egress charts section
-                        if (egressCharts.length > 0) {
-                            var egressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var egressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            egressCharts.forEach(function(chart) {
-                                egressGrid.appendChild(chart);
-                            });
-                            
-                            egressChartsContainer.appendChild(egressGrid);
-                            tabContents[0].appendChild(egressChartsContainer);
-                        }
-                        
-                        // Create ingress charts section
-                        if (ingressCharts.length > 0) {
-                            var ingressChartsContainer = E('div', { 'class': 'cbi-section-node' });
-                            var ingressGrid = E('div', { 
-                                'style': 'display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px;' 
-                            });
-                            
-                            ingressCharts.forEach(function(chart) {
-                                ingressGrid.appendChild(chart);
-                            });
-                            
-                            ingressChartsContainer.appendChild(ingressGrid);
-                            tabContents[1].appendChild(ingressChartsContainer);
-                        }
-                    }
-                }
-            }
-            
-            // Append tab contents to container
-            tabContents.forEach(function(content) {
-                tabsContainer.appendChild(content);
-            });
-            
-            contentContainer.appendChild(tabsContainer);
-        } else {
-            contentContainer.appendChild(E('div', { 'class': 'cbi-section' }, [
+
+        view.autorateData = autorateEnabled ? autorateStats : null;
+
+        if (!qosStats) {
+            dom.content(contentContainer, E('div', { 'class': 'cbi-section' }, [
                 E('p', {}, _('No QoS statistics available. Make sure QoSmate is running.'))
             ]));
+            return;
         }
+
+        // General information, displayed horizontally
+        var infoContainer = E('div', { 'style': 'display: flex; flex-wrap: wrap; margin-left: 0.25em;' });
+        var addInfo = function(label, value, color) {
+            if (!value) return;
+            infoContainer.appendChild(E('div', { 'style': 'margin-right: 1.5em; margin-bottom: 0.3em;' + (color ? ' color: ' + color + ';' : '') }, [
+                E('span', { 'style': 'font-weight: bold;' }, label), ' ', E('span', {}, value)
+            ]));
+        };
+
+        addInfo(_('Root Queueing Discipline:'), qosStats.root_qdisc);
+        addInfo(_('WAN Interface:'), qosStats.wan_interface);
+
+        // A rate of 0 disables that direction, so one of the tabs stays empty on purpose
+        var upRate = parseInt(uci.get('qosmate', 'settings', 'UPRATE') || '0');
+        var downRate = parseInt(uci.get('qosmate', 'settings', 'DOWNRATE') || '0');
+        if (upRate === 0 && downRate === 0)
+            addInfo(_('Shaping:'), _('disabled in both directions (both rates are 0)'), 'orange');
+        else if (downRate === 0)
+            addInfo(_('Shaping:'), _('egress only (DOWNRATE=0, no ingress statistics)'), 'orange');
+        else if (upRate === 0)
+            addInfo(_('Shaping:'), _('ingress only (UPRATE=0, no egress statistics)'), 'orange');
+
+        if (qosStats.root_qdisc === 'cake') {
+            addInfo(_('Priority Queue Type (Ingress):'), qosStats.priority_queue_ingress);
+            addInfo(_('Priority Queue Type (Egress):'), qosStats.priority_queue_egress);
+        } else if (qosStats.root_qdisc === 'hfsc' || qosStats.root_qdisc === 'hybrid') {
+            addInfo(_('Game Queue Discipline:'), qosStats.gameqdisc);
+        }
+
+        // Tabbed interface
+        var tabNames = [_('Egress (Upload)'), _('Ingress (Download)')].concat(autorateEnabled ? [_('Autorate')] : []);
+        var autorateTabIndex = autorateEnabled ? 2 : -1;
+        // Reset to first tab if saved index is out of range (e.g. autorate was disabled)
+        if (view.activeTabIndex >= tabNames.length) view.activeTabIndex = 0;
+
+        var tabContents = [ 'egress', 'ingress' ].map(function(direction) {
+            return E('div', { 'style': 'padding: 5px 0;' }, view.renderDirection(qosStats, direction));
+        });
+        var tabButtons = E('ul', { 'class': 'cbi-tabmenu', 'style': 'margin-left: 0; padding-left: 1px;' });
+
+        var showTab = function(index) {
+            view.activeTabIndex = index;
+            tabButtons.querySelectorAll('li').forEach(function(tab, i) {
+                tab.className = i === index ? 'cbi-tab' : 'cbi-tab-disabled';
+            });
+            tabContents.forEach(function(content, i) {
+                content.style.display = i === index ? 'block' : 'none';
+            });
+            if (autorateContainer) {
+                autorateContainer.style.display = index === autorateTabIndex ? 'block' : 'none';
+                if (index === autorateTabIndex) view.updateAutorateUI(view.autorateData);
+            }
+        };
+
+        tabNames.forEach(function(name, index) {
+            tabButtons.appendChild(E('li', {}, E('a', {
+                'href': '#',
+                'data-tab-index': index,
+                'click': function(ev) {
+                    ev.preventDefault();
+                    showTab(index);
+                }
+            }, name)));
+        });
+
+        dom.content(contentContainer, [
+            E('div', { 'class': 'cbi-section', 'style': 'margin-bottom: 5px;' }, [
+                E('h3', { 'style': 'margin-bottom: 0.5em;' }, _('General Information')),
+                infoContainer
+            ]),
+            E('div', { 'class': 'cbi-section', 'style': 'padding: 0; margin-bottom: 5px;' }, [ tabButtons ].concat(tabContents))
+        ]);
+        showTab(view.activeTabIndex);
     },
-    
+
     // Build a DOM legend element from items array [{label, color, dashed}]
     buildChartLegend: function(container, items) {
         dom.content(container, '');

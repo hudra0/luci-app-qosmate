@@ -221,6 +221,10 @@ return view.extend({
             _('Log every rate change to system log (for debugging). May spam logs.'));
         o.rmempty = false;
 
+        o = s.option(form.Flag, 'flash_history', _('Enable long-term history'),
+            _('Keep up to 30 days of the autorate history for the Statistics tab. It is written to the flash storage once an hour.'));
+        o.rmempty = false;
+
         o = s.option(form.Value, 'min_ul_rate', _('Min Upload Rate (kbps)'),
             _('Leave empty for auto-calculation (25% of configured upload rate).'));
         o.datatype = 'uinteger';
