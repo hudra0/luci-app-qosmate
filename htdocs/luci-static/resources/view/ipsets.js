@@ -23,6 +23,9 @@ return view.extend({
             if (!/^[a-zA-Z0-9_]+$/.test(value)) {
                 return _('Set name must contain only letters, numbers, and underscore');
             }
+            if (/^[0-9]/.test(value)) {
+                return _('Set name must not start with a number');
+            }
             return true;
         };
 

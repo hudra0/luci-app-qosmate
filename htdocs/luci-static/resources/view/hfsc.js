@@ -163,7 +163,10 @@ return view.extend({
         o.value('paretonormal', _('Pareto Normal'));
         o.default = 'normal';
 
-        createOption('pktlossp', _('Packet Loss Percentage'), _('Percentage of packet loss'), _('Default: none'));
+        o = createOption('pktlossp', _('Packet Loss Percentage'), _('Percentage of packet loss'), _('Default: none'));
+        o.validate = function(section_id, value) {
+            return (!value || /^[a-zA-Z0-9.% ]+$/.test(value)) ? true : _('Expecting "none" or a percentage such as 1%');
+        };
 
         return m.render();
         });
