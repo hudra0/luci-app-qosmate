@@ -2,26 +2,6 @@
 
 local jsonc = require "luci.jsonc"
 
--- Check if an IP address is private - not needed at the moment
-local function is_private_ip(ip)
-    if not ip or ip == "" then
-        return false
-    end
-
-    if ip:match(":") then  -- IPv6
-        -- Check for ULA (fc00::/7), link-local (fe80::/10), or loopback (::1)
-        return ip:match("^f[cd]") or ip:match("^fe80:") or ip == "::1"
-    else  -- IPv4
-        local octets = {ip:match("(%d+)%.(%d+)%.(%d+)%.(%d+)")}
-        if not octets[1] then return false end
-        local first, second = tonumber(octets[1]), tonumber(octets[2])
-        -- Check for private IPv4 ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-        return (first == 10) or
-               (first == 172 and second >= 16 and second <= 31) or
-               (first == 192 and second == 168)
-    end
-end
-
 -- Parse a single connection line from nf_conntrack
 local function parse_connection(line)
     local conn = {}
@@ -34,8 +14,11 @@ local function parse_connection(line)
         -- Handle ICMP and ICMPv6 protocols
         conn.src, conn.dst, conn.type, conn.code, conn.id = 
             line:match("src=(%S+)%s+dst=(%S+)%s+type=(%d+)%s+code=(%d+)%s+id=(%d+)")
-        conn.in_packets, conn.in_bytes = line:match("packets=(%d+)%s+bytes=(%d+)")
-        conn.out_packets, conn.out_bytes = conn.in_packets, conn.in_bytes
+        -- The first direction is the original one, as below
+        local packets1, bytes1, packets2, bytes2 =
+            line:match("packets=(%d+)%s+bytes=(%d+).*packets=(%d+)%s+bytes=(%d+)")
+        conn.out_packets, conn.in_packets = tonumber(packets1), tonumber(packets2)
+        conn.out_bytes, conn.in_bytes = tonumber(bytes1), tonumber(bytes2)
         conn.sport, conn.dport = "-", "-"  -- ICMP doesn't use ports
     else
         -- Handle other protocols (e.g., TCP, UDP)
@@ -71,23 +54,22 @@ local function parse_connection(line)
 end
 
 -- Retrieve all current connections from nf_conntrack
-local function get_connections()
+-- max_connections: number of connections to read, 0 for all, nil for the configured default
+local function get_connections(max_connections)
     local conn_list = {}
     
-    -- Read MAX_CONNECTIONS from config
-    local max_connections = 0
-    local config = io.popen("uci get qosmate.advanced.MAX_CONNECTIONS 2>/dev/null")
-    if config then
-        local value = config:read("*line")
-        config:close()
-        if value and value ~= "" then
-            max_connections = tonumber(value) or 0
+    if not max_connections then
+        local config = io.popen("uci get qosmate.advanced.MAX_CONNECTIONS 2>/dev/null")
+        if config then
+            max_connections = tonumber(config:read("*line") or "")
+            config:close()
         end
+        max_connections = max_connections or 0
     end
     
     local f = io.open("/proc/net/nf_conntrack", "r")
     if not f then
-        return {}, max_connections
+        return {}, max_connections, 0, 0
     end
 
     local count = 0
@@ -139,15 +121,18 @@ local function get_connections()
         connections[key] = conn
     end
 
-    return connections, max_connections
+    return connections, max_connections, max_entries, #conn_list
 end
 
 -- Define RPC methods
 local methods = {
     getConntrackDSCP = {
-        call = function()
-            local connections, max_connections = get_connections()
-            return {result = jsonc.stringify({connections = connections, max_connections = max_connections})}
+        args = { max_connections = 0 },
+        call = function(args)
+            local connections, max_connections, listed, total = get_connections(args and tonumber(args.max_connections))
+            return {result = jsonc.stringify({
+                connections = connections, max_connections = max_connections, listed = listed, total = total
+            })}
         end
     }
 }

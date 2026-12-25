@@ -1,16 +1,23 @@
 'use strict';
 'require view';
-'require poll';
 'require rpc';
-'require ui';
-'require form';
 'require uci';
 
 var callQoSmateConntrackDSCP = rpc.declare({
     object: 'luci.qosmate',
     method: 'getConntrackDSCP',
+    params: [ 'max_connections' ],
     expect: { }
 });
+
+// The limit only concerns this page, so each browser remembers its own. MAX_CONNECTIONS in the
+// config is the default.
+var LIMIT_KEY = 'qosmate.max_connections';
+
+function getStoredLimit() {
+    var limit = parseInt(window.localStorage.getItem(LIMIT_KEY), 10);
+    return isNaN(limit) ? parseInt(uci.get('qosmate', 'advanced', 'MAX_CONNECTIONS') || '0', 10) : limit;
+}
 
 var dscpToString = function(mark) {
     var dscp = mark & 0x3F;
@@ -53,7 +60,7 @@ var convertToKbps = function(bytesPerSecond) {
 
 return view.extend({
     pollInterval: 1,
-    lastData: {},
+    connections: [],
     filter: '',
     sortColumn: 'bytes',
     sortDescending: true,
@@ -62,27 +69,15 @@ return view.extend({
     lastUpdateTime: 0,
     autoRefresh: true,
     refreshTimeout: null,
-    hasPolledOnce: false,
 
     load: function() {
-        return Promise.all([
-            L.resolveDefault(callQoSmateConntrackDSCP(), { connections: {} }),
-            uci.load('qosmate')
-        ]);
+        return uci.load('qosmate');
     },
 
-    render: function(data) {
+    render: function() {
         var view = this;
-        var connections = [];
-        var max_connections = 0;
-        
-        if (data[0] && data[0].connections) {
-            connections = Object.values(data[0].connections);
-            max_connections = data[0].max_connections || 0;
-        }
-        
-        // Get current UCI value for dropdown
-        var current_uci_limit = uci.get('qosmate', 'advanced', 'MAX_CONNECTIONS') || '0';
+
+        view.maxConnections = getStoredLimit();
 
         var filterInput = E('input', {
             'type': 'text',
@@ -93,7 +88,7 @@ return view.extend({
 
         filterInput.addEventListener('input', function(ev) {
             view.filter = ev.target.value.toLowerCase();
-            view.updateTable(connections);
+            view.renderTable();
         });
 
         // Create connection limit dropdown
@@ -101,9 +96,9 @@ return view.extend({
             'id': 'connection_limit_select',
             'style': 'margin-left: 10px;',
             'change': function(ev) {
-                var newLimit = parseInt(ev.target.value);
-                
-                applyConnectionLimit(newLimit);
+                view.maxConnections = parseInt(ev.target.value, 10);
+                window.localStorage.setItem(LIMIT_KEY, view.maxConnections);
+                refreshConnections(view);
             }
         }, [
             E('option', { 'value': '0' }, _('Unlimited')),
@@ -116,41 +111,7 @@ return view.extend({
             E('option', { 'value': '5000' }, _('5000'))
         ]);
 
-        // Set current value from UCI
-        limitSelect.value = current_uci_limit;
-
-        // Function to apply connection limit directly
-        function applyConnectionLimit(newLimit) {
-            return uci.load('qosmate').then(function() {
-                uci.set('qosmate', 'advanced', 'MAX_CONNECTIONS', newLimit.toString());
-                return uci.save();
-            }).then(function() {
-                return uci.apply();
-            }).then(function() {
-                uci.unload('qosmate');
-                return uci.load('qosmate');
-            }).then(function() {
-                setTimeout(function() {
-                    view.load().then(function(newData) {
-                        var newConnections = [];
-                        var newMaxConnections = 0;
-                        if (newData[0] && newData[0].connections) {
-                            newConnections = Object.values(newData[0].connections);
-                            newMaxConnections = newData[0].max_connections || 0;
-                        }
-                        view.updateTable(newConnections);
-                        view.updateLimitWarning(newMaxConnections, newConnections.length);
-                        
-                        // Update dropdown to reflect current value
-                        limitSelect.value = newMaxConnections.toString();
-                    });
-                }, 1000);
-            }).catch(function(error) {
-                console.error('Error applying UCI changes:', error);
-                // Show error but don't persist notification
-                ui.addNotification(null, E('p', _('Failed to apply connection limit: %s').format(error.message || error)), 'error');
-            });
-        }
+        limitSelect.value = view.maxConnections.toString();
 
         // Create limit warning (initially hidden)
         var limitWarning = E('div', {
@@ -158,13 +119,15 @@ return view.extend({
             'style': 'background-color: #fff3cd; color: #856404; padding: 10px; margin: 10px 0; border-radius: 5px; display: none;'
         });
 
-        view.updateLimitWarning = function(maxConnections, currentCount) {
-            if (maxConnections > 0) {
-                limitWarning.innerHTML = '⚠️ ' + _('Limited to %d connections. Some connections may not be shown.').format(maxConnections);
-                limitWarning.style.display = 'block';
-            } else {
-                limitWarning.style.display = 'none';
-            }
+        view.updateLimitWarning = function(maxConnections, listed, total) {
+            var text = '';
+            if (maxConnections > 0)
+                text = _('Limited to %d connections. Some connections may not be shown.').format(maxConnections);
+            else if (listed < total)
+                text = _('The router is busy: only the %d largest of %d connections are shown.').format(listed, total);
+
+            limitWarning.textContent = '⚠️ ' + text;
+            limitWarning.style.display = text ? 'block' : 'none';
         };
 
         var table = E('table', { 'class': 'table cbi-section-table', 'id': 'qosmate_connections' }, [
@@ -192,87 +155,104 @@ return view.extend({
             ]));
         };
 
-        view.updateTable = function(connections) {
+        // Takes in a new list of connections and derives the rates from the previous one
+        view.updateConnections = function(connections) {
+            var currentTime = Date.now() / 1000;
+            var timeDiff = currentTime - view.lastUpdateTime;
+            view.lastUpdateTime = currentTime;
+
+            // Only what is still listed keeps its history
+            var previousHistory = view.connectionHistory;
+            view.connectionHistory = {};
+
+            connections.forEach(function(conn) {
+                var key = conn.layer3 + conn.protocol + conn.src + conn.sport + conn.dst + conn.dport;
+                var lastConn = previousHistory[key];
+
+                if (lastConn) {
+                    view.connectionHistory[key] = lastConn;
+                } else {
+                    view.connectionHistory[key] = {
+                        inPpsHistory: [],
+                        outPpsHistory: [],
+                        inBpsHistory: [],
+                        outBpsHistory: [],
+                        lastInPackets: conn.in_packets,
+                        lastOutPackets: conn.out_packets,
+                        lastInBytes: conn.in_bytes,
+                        lastOutBytes: conn.out_bytes,
+                        lastTimestamp: currentTime
+                    };
+                }
+
+                var history = view.connectionHistory[key];
+                var instantInPps = 0, instantOutPps = 0, instantInBps = 0, instantOutBps = 0;
+
+                if (lastConn && timeDiff > 0) {
+                    var inPacketDiff = Math.max(0, conn.in_packets - history.lastInPackets);
+                    var outPacketDiff = Math.max(0, conn.out_packets - history.lastOutPackets);
+                    var inBytesDiff = Math.max(0, conn.in_bytes - history.lastInBytes);
+                    var outBytesDiff = Math.max(0, conn.out_bytes - history.lastOutBytes);
+
+                    instantInPps = Math.round(inPacketDiff / timeDiff);
+                    instantOutPps = Math.round(outPacketDiff / timeDiff);
+                    instantInBps = Math.round(inBytesDiff / timeDiff);
+                    instantOutBps = Math.round(outBytesDiff / timeDiff);
+
+                    history.inPpsHistory.push(instantInPps);
+                    history.outPpsHistory.push(instantOutPps);
+                    history.inBpsHistory.push(instantInBps);
+                    history.outBpsHistory.push(instantOutBps);
+
+                    if (history.inPpsHistory.length > view.historyLength) {
+                        history.inPpsHistory.shift();
+                        history.outPpsHistory.shift();
+                        history.inBpsHistory.shift();
+                        history.outBpsHistory.shift();
+                    }
+                }
+
+                history.lastInPackets = conn.in_packets;
+                history.lastOutPackets = conn.out_packets;
+                history.lastInBytes = conn.in_bytes;
+                history.lastOutBytes = conn.out_bytes;
+                history.lastTimestamp = currentTime;
+
+                var avgInPps = Math.round(history.inPpsHistory.reduce((a, b) => a + b, 0) / history.inPpsHistory.length) || 0;
+                var avgOutPps = Math.round(history.outPpsHistory.reduce((a, b) => a + b, 0) / history.outPpsHistory.length) || 0;
+                var avgInBps = Math.round(history.inBpsHistory.reduce((a, b) => a + b, 0) / history.inBpsHistory.length) || 0;
+                var avgOutBps = Math.round(history.outBpsHistory.reduce((a, b) => a + b, 0) / history.outBpsHistory.length) || 0;
+                var maxInPps = Math.max(...history.inPpsHistory, 0);
+                var maxOutPps = Math.max(...history.outPpsHistory, 0);
+
+                conn.avgInPps = avgInPps;
+                conn.avgOutPps = avgOutPps;
+                conn.maxInPps = maxInPps;
+                conn.maxOutPps = maxOutPps;
+                conn.avgInBps = avgInBps;
+                conn.avgOutBps = avgOutBps;
+            });
+
+            view.connections = connections;
+            view.renderTable();
+        };
+
+        // Draws the current list with the current filter and sorting
+        view.renderTable = function() {
+            var connections = view.connections;
+            var connectionCountDisplay = document.getElementById('connection_count_display');
+
             try {
                 // Remove all rows except the header
                 while (table.rows.length > 1) {
                     table.deleteRow(1);
                 }
-            
-                var currentTime = Date.now() / 1000;
-                var timeDiff = currentTime - view.lastUpdateTime;
-                view.lastUpdateTime = currentTime;
-            
-                connections.forEach(function(conn) {
-                    var key = conn.layer3 + conn.protocol + conn.src + conn.sport + conn.dst + conn.dport;
-                    var lastConn = view.lastData[key];
-                    
-                    if (!view.connectionHistory[key]) {
-                        view.connectionHistory[key] = {
-                            inPpsHistory: [],
-                            outPpsHistory: [],
-                            inBpsHistory: [],
-                            outBpsHistory: [],
-                            lastInPackets: conn.in_packets,
-                            lastOutPackets: conn.out_packets,
-                            lastInBytes: conn.in_bytes,
-                            lastOutBytes: conn.out_bytes,
-                            lastTimestamp: currentTime
-                        };
-                    }
-            
-                    var history = view.connectionHistory[key];
-                    var instantInPps = 0, instantOutPps = 0, instantInBps = 0, instantOutBps = 0;
-            
-                    if (lastConn && timeDiff > 0) {
-                        var inPacketDiff = Math.max(0, conn.in_packets - history.lastInPackets);
-                        var outPacketDiff = Math.max(0, conn.out_packets - history.lastOutPackets);
-                        var inBytesDiff = Math.max(0, conn.in_bytes - history.lastInBytes);
-                        var outBytesDiff = Math.max(0, conn.out_bytes - history.lastOutBytes);
-                        
-                        instantInPps = Math.round(inPacketDiff / timeDiff);
-                        instantOutPps = Math.round(outPacketDiff / timeDiff);
-                        instantInBps = Math.round(inBytesDiff / timeDiff);
-                        instantOutBps = Math.round(outBytesDiff / timeDiff);
-            
-                        history.inPpsHistory.push(instantInPps);
-                        history.outPpsHistory.push(instantOutPps);
-                        history.inBpsHistory.push(instantInBps);
-                        history.outBpsHistory.push(instantOutBps);
-            
-                        if (history.inPpsHistory.length > view.historyLength) {
-                            history.inPpsHistory.shift();
-                            history.outPpsHistory.shift();
-                            history.inBpsHistory.shift();
-                            history.outBpsHistory.shift();
-                        }
-                    }
-            
-                    history.lastInPackets = conn.in_packets;
-                    history.lastOutPackets = conn.out_packets;
-                    history.lastInBytes = conn.in_bytes;
-                    history.lastOutBytes = conn.out_bytes;
-                    history.lastTimestamp = currentTime;
-            
-                    var avgInPps = Math.round(history.inPpsHistory.reduce((a, b) => a + b, 0) / history.inPpsHistory.length) || 0;
-                    var avgOutPps = Math.round(history.outPpsHistory.reduce((a, b) => a + b, 0) / history.outPpsHistory.length) || 0;
-                    var avgInBps = Math.round(history.inBpsHistory.reduce((a, b) => a + b, 0) / history.inBpsHistory.length) || 0;
-                    var avgOutBps = Math.round(history.outBpsHistory.reduce((a, b) => a + b, 0) / history.outBpsHistory.length) || 0;
-                    var maxInPps = Math.max(...history.inPpsHistory, 0);
-                    var maxOutPps = Math.max(...history.outPpsHistory, 0);
-            
-                    conn.avgInPps = avgInPps;
-                    conn.avgOutPps = avgOutPps;
-                    conn.maxInPps = maxInPps;
-                    conn.maxOutPps = maxOutPps;
-                    conn.avgInBps = avgInBps;
-                    conn.avgOutBps = avgOutBps;
-                    view.lastData[key] = conn;
-                });
-            
+
                 connections.sort(view.sortFunction.bind(view));
             
                 connections.forEach(function(conn) {
+                    var dscpString = dscpToString(conn.dscp);
+
                     if (view.filter) {
                         // Split the filter string by whitespace to get individual tokens
                         var tokens = view.filter.split(/\s+/).map(function(token) {
@@ -280,15 +260,12 @@ return view.extend({
                         });
 
                         // Collect the relevant fields for matching
-                        var dscpString = dscpToString(conn.dscp);
-                        var srcFull = conn.src + (conn.sport !== "-" ? ':' + conn.sport : '');
-                        var dstFull = conn.dst + (conn.dport !== "-" ? ':' + conn.dport : '');
                         var fields = [
-                            conn.protocol.toLowerCase(),
-                            srcFull.toLowerCase(),
-                            dstFull.toLowerCase(),
-                            dscpString.toLowerCase()
-                        ];
+                            conn.protocol,
+                            conn.src + (conn.sport !== "-" ? ':' + conn.sport : ''),
+                            conn.dst + (conn.dport !== "-" ? ':' + conn.dport : ''),
+                            dscpString
+                        ].map(function(field) { return field.toLowerCase(); });
 
                         // Each token must match at least one field (AND logic across tokens, OR logic across fields)
                         var pass = tokens.every(function(t) {
@@ -302,7 +279,6 @@ return view.extend({
                     }
                     var srcFull = conn.src + ':' + (conn.sport || '-');
                     var dstFull = conn.dst + ':' + (conn.dport || '-');
-                    var dscpString = dscpToString(conn.dscp);
                     
                     table.appendChild(E('tr', { 'class': 'tr' }, [
                         E('td', { 'class': 'td' }, conn.protocol.toUpperCase()),
@@ -349,7 +325,6 @@ return view.extend({
                 view.updateSortIndicators();
                 
                 // Update connection count display
-                var connectionCountDisplay = document.getElementById('connection_count_display');
                 if (connectionCountDisplay) {
                     connectionCountDisplay.textContent = _('Connections: ') + connections.length;
                 }
@@ -365,16 +340,11 @@ return view.extend({
                 ]));
                 
                 // Update connection count display for error case
-                var connectionCountDisplay = document.getElementById('connection_count_display');
                 if (connectionCountDisplay) {
                     connectionCountDisplay.textContent = _('Connections: Error');
                 }
             }
         };
-
-        view.updateTable(connections);
-        view.updateLimitWarning(max_connections, connections.length);
-        this.updateSortIndicators();
 
         // Trigger the adaptive polling:
         adaptivePoll(view);
@@ -514,9 +484,7 @@ return view.extend({
         // Defer sorting + table update to reduce blocking in click event handler
         var view = this;
         setTimeout(function() {
-            var connections = Object.values(view.lastData);
-            view.updateTable(connections);
-            view.updateSortIndicators();
+            view.renderTable();
         }, 0);
     },
 
@@ -577,48 +545,49 @@ return view.extend({
     handleReset: null
 });
 
+// Fetches the connections once and shows them. Resolves to the response time in ms.
+function refreshConnections(view) {
+    var startTime = Date.now();
+
+    return callQoSmateConntrackDSCP(view.maxConnections).then(function(result) {
+        if (result && result.connections) {
+            view.updateConnections(Object.values(result.connections));
+            view.updateLimitWarning(result.max_connections || 0, result.listed, result.total);
+        } else {
+            console.warn('Invalid data received:', result);
+            // Show error message to user
+            view.showErrorMessage(_('No connection data received'));
+        }
+    }).catch(function(error) {
+        console.error('Polling error:', error);
+        // Show error message to user instead of keeping old data
+        view.showErrorMessage(_('Connection error - check network'));
+    }).then(function() {
+        return Date.now() - startTime;
+    });
+}
+
 // Adaptive polling function that measures response time and adjusts the polling interval.
 function adaptivePoll(view) {
     if (!view.autoRefresh) {
         return; // Do not schedule a new poll if auto-refresh is paused
     }
-    var startTime = Date.now();
-    L.resolveDefault(callQoSmateConntrackDSCP(), { connections: {} }).then(function(result) {
-        var responseTime = Date.now() - startTime;
-        
-        // Adjust the polling interval based on response time.        
-        if (!view.hasPolledOnce) {
-            view.pollInterval = 3;
-            view.hasPolledOnce = true;
-        } else if (responseTime > 2000) { // If response time exceeds 2000ms, increase interval.
-            view.pollInterval = Math.min(view.pollInterval + 1, 10); // Max poll interval of 10 seconds.
-        } else if (responseTime < 1000 && view.pollInterval > 1) { // If response time is less than 1000ms and poll interval is greater than 1 second, decrease interval.
-            view.pollInterval = Math.max(view.pollInterval - 1, 1); // Min poll interval of 1 second.
-        }
+
+    // Nobody looks at a hidden tab, so spare the router the work until it is shown again
+    (document.hidden ? Promise.resolve(0) : refreshConnections(view)).then(function(responseTime) {
+        // Pause at least twice as long as the answer took: 1 second on a fast router, up to 10 on a slow one
+        view.pollInterval = Math.min(Math.max(Math.ceil(responseTime / 500), 1), 10);
+
         // Update the polling interval display in the UI.
         var pollDisplay = document.getElementById('poll_interval_display');
         if (pollDisplay) {
             pollDisplay.textContent = _('Polling Interval: ') + view.pollInterval + ' s';
         }
-        
-        if (result && result.connections) {
-            var connections = Object.values(result.connections);
-            var max_connections = result.max_connections || 0;
-            
-            view.updateTable(connections);
-            view.updateLimitWarning(max_connections, connections.length);
-        } else {
-            console.warn('Invalid data received:', result);
-            // Show error message to user
-            view.showErrorMessage('No connection data received');
-        }
-    }).catch(function(error) {
-        console.error('Polling error:', error);
-        // Show error message to user instead of keeping old data
-        view.showErrorMessage('Connection error - check network');
-    }).finally(function() {
+
         // Schedule the next poll only if auto-refresh is not paused
         if (view.autoRefresh) {
+            // Pause and Resume during a request start a second round, only one may go on
+            clearTimeout(view.refreshTimeout);
             view.refreshTimeout = setTimeout(function() {
                 adaptivePoll(view);
             }, view.pollInterval * 1000);
