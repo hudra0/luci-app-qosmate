@@ -147,28 +147,19 @@ return view.extend({
     pollHandler: null,
     pollInterval: 8,
     
-    load: function() {
-        this.counterData = {};
-        return this.super && this.super('load') || Promise.resolve();
-    },
-    
     // Create polling function for rule counter updates
     createPollFunction: function() {
         var view = this;
         return function() {
+            // Nobody looks at a hidden tab, so spare the router the work until it is shown again
+            if (document.hidden)
+                return Promise.resolve();
 
             return callRuleCounters().then(function(result) {
-
-                if (result && Array.isArray(result)) {
-
+                if (Array.isArray(result))
                     view.updateCounterData(result);
-                } else {
-
-                }
-                return result;
             }).catch(function(err) {
-
-                return null;
+                console.error('Error fetching rule counters:', err);
             });
         };
     },
@@ -183,28 +174,15 @@ return view.extend({
         var startPollingWhenReady = function() {
             var luciTable = document.querySelector('.cbi-section-table');
 
-            
             if (luciTable) {
-
                 view.pollHandler = view.createPollFunction();
-                poll.add(view.pollHandler, view.pollInterval);
-                view.pollHandler(); // Initial call
+                poll.add(view.pollHandler, view.pollInterval); // runs it at once
             } else {
-
                 setTimeout(startPollingWhenReady, 1000); // Retry after 1 second
             }
         };
         
         startPollingWhenReady();
-    },
-    
-    // Stop counter polling
-    stopCounterPolling: function() {
-        if (this.pollHandler) {
-            poll.remove(this.pollHandler);
-            this.pollHandler = null;
-
-        }
     },
     
     // Update counter data and refresh UI
@@ -232,10 +210,8 @@ return view.extend({
             // Find LuCI table and Activity column
             var table = document.querySelector('.cbi-section-table');
             if (!table) {
-
                 return;
             }
-            
 
             var headerRow = table.querySelector('tr');
             var activityColumnIndex = -1;
@@ -245,7 +221,6 @@ return view.extend({
                 headers.forEach(function(th, index) {
                     if (th.textContent.includes(_('Activity'))) {
                         activityColumnIndex = index;
-
                     }
                 });
             }
@@ -253,16 +228,13 @@ return view.extend({
             if (activityColumnIndex >= 0) {
                 var dataRows = table.querySelectorAll('tr[data-sid]');
 
-                
                 dataRows.forEach(function(row) {
                     var sectionId = row.getAttribute('data-sid');
                     var cells = row.querySelectorAll('td');
                     if (cells[activityColumnIndex] && sectionId) {
                         var ruleName = uci.get('qosmate', sectionId, 'name');
                         var counterEnabled = uci.get('qosmate', sectionId, 'counter');
-                        
 
-                        
                         var activityCell = cells[activityColumnIndex];
                         var content = view.formatCounterDisplay(ruleName, counterEnabled);
                         activityCell.innerHTML = '';
@@ -578,30 +550,12 @@ return view.extend({
         };
 
         var self = this;
-        // Store reference to the map for grid updates
-        this.gridMap = m;
-        this.gridSection = s;
-        
+
         return m.render().then(function(rendered) {
-            // Store view instance globally for textvalue access
-            document.qosmateRulesView = self;
-            
             // Start counter polling
-            if (!self.pollHandler) {
-                self.startCounterPolling();
-            }
-            
+            self.startCounterPolling();
+
             return rendered;
         });
-    },
-    
-    // Handle view destruction - cleanup polling
-    handleDestroy: function() {
-        this.stopCounterPolling();
-    },
-    
-    // Handle window unload - cleanup polling
-    handleUnload: function() {
-        this.stopCounterPolling();
     }
 });
