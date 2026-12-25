@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require dom';
 'require form';
 'require ui';
 'require uci';
@@ -269,11 +270,10 @@ return view.extend({
         o.write = function() {};
         o.remove = function() {};
         o.renderWidget = function() {
-            return Promise.all([
-                fs.exec_direct('/etc/init.d/qosmate', ['check_version'])
-            ]).then(function(res) {
-                var output = res[0];
-                
+            // The answer may have to wait for GitHub, the page does not
+            var widget = E('div', {}, E('em', { 'class': 'spinning' }, _('Loading…')));
+
+            fs.exec_direct('/etc/init.d/qosmate', ['check_version']).then(function(output) {
                 // A backend from a package has no update channel
                 if (/^Update channel: package$/m.test(output))
                     return E('em', {}, _('Updates are installed with apk or in System → Software.'));
@@ -390,7 +390,13 @@ return view.extend({
                         }, _('Change Update Channel'))
                     ])
                 ]);
+            }).catch(function(err) {
+                return E('em', {}, [ err.message ]);
+            }).then(function(content) {
+                dom.content(widget, content);
             });
+
+            return widget;
         };
 
             return m.render();

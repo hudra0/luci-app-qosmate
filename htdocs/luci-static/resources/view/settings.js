@@ -1,10 +1,10 @@
 'use strict';
 'require view';
+'require dom';
 'require form';
 'require ui';
 'require uci';
 'require fs';
-'require poll';
 'require tools.widgets as widgets';
 const UI_VERSION = '1.2.0';
 const UI_UPD_CHANNEL = 'release';
@@ -37,14 +37,69 @@ var versionInfo = {
 };
 // The installed packages, set when the backend comes from a package. apk then installs the updates.
 var packageInfo = null;
+// The answers of the router the page does not wait for
+var healthCheckReady = null;
+var versionInfoReady = null;
+
+// Some commands take longer than a request may last: LuCI gives up after 20 s, rpcd kills the command
+// after 30 s and uhttpd after 60 s. They run detached: the backend prints the path of the output file
+// right away and ends the file with a marker.
+function pollOutput(outputFile, marker, seconds, onProgress) {
+    var deadline = Date.now() + 5 * 60 * 1000;
+    var lastError;
+
+    return (function poll() {
+        // read_direct, because ubus file.read stops at the first NUL byte and the output file can
+        // contain NUL padding while it is still being written
+        return fs.read_direct(outputFile).catch(function(err) { lastError = err; return ''; }).then(function(output) {
+            if (marker.test(output))
+                return output;
+
+            if (Date.now() > deadline)
+                throw new Error(lastError ? _('No result, last error: ') + lastError : _('Not finished within 5 minutes.'));
+
+            if (onProgress)
+                onProgress(output);
+
+            return new Promise(function(resolve) { window.setTimeout(resolve, seconds * 1000); }).then(poll);
+        });
+    })();
+}
+
+// Settles when the action is finished, and fails when the action has failed. Uses exec_direct, because
+// rpcd can miss the end of a command that leaves a process running, and then answers after 30 s.
+function runService(action) {
+    return fs.exec_direct('/etc/init.d/qosmate', ['service_detached', action]).then(function(res) {
+        var outputFile = res.trim();
+
+        // An older backend prints its usage instead of a path
+        if (outputFile.charAt(0) !== '/')
+            throw _('The backend is too old, please update it.');
+
+        return pollOutput(outputFile, /^SERVICE_DONE/m, 1);
+    }).then(function(output) {
+        var result = output.match(/^([\s\S]*?)SERVICE_DONE rv=(\d+)/);
+        if (result[2] !== '0')
+            throw result[1].trim() || _('exit code %d').format(result[2]);
+    });
+}
 
 // A package installation does not start while qosmate is disabled: activate enables it first,
 // or restarts it when it is enabled already. Unlike start, activate fails when the setup fails.
-function activateService() {
-    return fs.exec('/etc/init.d/qosmate', ['activate']).then(function(res) {
-        if (res.code !== 0)
-            throw (res.stderr || res.stdout || '').trim() || _('exit code %d').format(res.code);
+function startService(otherwise) {
+    return healthCheckReady.then(function() {
+        return runService(healthCheckData.isPackage ? 'activate' : otherwise);
     });
+}
+
+// Renders a row of the form whose content follows once the promise is settled
+function renderLater(title, promise, render) {
+    var label = E('label', { 'class': 'cbi-value-title' }, title);
+    var field = E('div', { 'class': 'cbi-value-field' }, E('em', { 'class': 'spinning' }, _('Loading…')));
+
+    promise.then(function() { dom.content(field, render(label)); });
+
+    return E('div', { 'class': 'cbi-value' }, [ label, field ]);
 }
 
 // Check if Software Flow Offloading is enabled  
@@ -52,29 +107,12 @@ function isSfoEnabled() {
     return uci.get('firewall', '@defaults[0]', 'flow_offloading') === '1';
 }
 
-// The auto-setup runs detached, because a speed test regularly takes longer than uhttpd's
-// script_timeout (60s by default) and a request waiting for the whole run gets killed. Progress is
-// followed in the output file, which the backend ends with the AUTO_SETUP_DONE marker.
-function pollAutoSetupOutput(outputFile, tries, lastError) {
-    // read_direct, because ubus file.read stops at the first NUL byte and the output file can
-    // contain NUL padding while it is still being written
-    return fs.read_direct(outputFile).catch(function(err) { lastError = err; return ''; }).then(function(output) {
-        if (/^AUTO_SETUP_DONE/m.test(output))
-            return output;
-
-        if (tries <= 0)
-            return Promise.reject(new Error(lastError
-                ? _('Auto setup did not finish, last error: ') + lastError
-                : _('Auto setup did not finish within 5 minutes.')));
-
-        var status = document.getElementById('qosmate-auto-setup-status');
-        var lines = output.replace(/\r/g, '\n').trim().split('\n');
-        if (status && lines[lines.length - 1])
-            status.textContent = lines[lines.length - 1];
-
-        return new Promise(function(resolve) { window.setTimeout(resolve, 2000); })
-            .then(function() { return pollAutoSetupOutput(outputFile, tries - 1, lastError); });
-    });
+// Shows the last line of the output in the dialog
+function showAutoSetupProgress(output) {
+    var status = document.getElementById('qosmate-auto-setup-status');
+    var lines = output.replace(/\r/g, '\n').trim().split('\n');
+    if (status && lines[lines.length - 1])
+        status.textContent = lines[lines.length - 1];
 }
 
 function fetchVersionInfo() {
@@ -156,18 +194,20 @@ function fetchVersionInfo() {
 
 return view.extend({
     load: function() {
+        // Neither holds up the page: the version check may have to wait for GitHub, and the health
+        // check waits for a restart that is still running
+        healthCheckReady = this.fetchHealthCheck();
+        versionInfoReady = fetchVersionInfo();
+
         return Promise.all([
             uci.load('qosmate'),
             uci.load('firewall'),
-            this.fetchHealthCheck(),
-            fetchVersionInfo(),
             fs.read('/tmp/qosmate/cake_type').then(function(res) {
                 activeCakeType = (res || '').trim() || null;
             }).catch(function() { activeCakeType = null; })
         ]).catch(error => {
             console.error('Error in load function:', error);
             ui.addNotification(null, E('p', _('Error loading initial data: %s').format(error.message || error)), 'error');
-            return [null, null, null];
         });
     },
 
@@ -191,9 +231,10 @@ return view.extend({
                 
                 healthCheckData = {
                     details: detailsArray,
-                    errors: errorsCount
+                    errors: errorsCount,
+                    // only the files of a script installation have checksums
+                    isPackage: /packages:/.test(statusString) && !/_integrity:/.test(statusString)
                 };
-               // console.log("Health check data loaded successfully:", healthCheckData);
             })
             .catch((err) => {
                 console.error('Health check failed:', err);
@@ -218,15 +259,16 @@ return view.extend({
         o = s_info.option(form.DummyValue, '_version', _('Version Information'));
         o.rawhtml = true;
         o.render = function(section_id) {
+            return renderLater(_('Version Information'), versionInfoReady, this.renderVersion.bind(this));
+        };
+        o.renderVersion = function(label) {
             if (packageInfo) {
-                return E('div', { 'class': 'cbi-value' }, [
-                    E('label', { 'class': 'cbi-value-title' }, _('Installed packages')),
-                    E('div', { 'class': 'cbi-value-field' }, [
-                        E('div', {}, packageInfo.join(', ')),
-                        E('div', { 'class': 'cbi-value-description' },
-                            _('Updates are installed with apk or in System → Software.'))
-                    ])
-                ]);
+                dom.content(label, _('Installed packages'));
+                return [
+                    E('div', {}, packageInfo.join(', ')),
+                    E('div', { 'class': 'cbi-value-description' },
+                        _('Updates are installed with apk or in System → Software.'))
+                ];
             }
 
             // Determine if an update is available for backend
@@ -495,14 +537,16 @@ return view.extend({
                 buttonContainer.appendChild(updateButton);
                 container.appendChild(buttonContainer);
             }
-            
-            return E('div', { 'class': 'cbi-value' }, [
-                E('label', { 'class': 'cbi-value-title' }, _('Version Information')),
-                E('div', { 'class': 'cbi-value-field' }, [
-                    container
-                ])
-            ]);
-        };        
+
+            // Both parts are released together and rely on each other
+            if (versionInfo.backend.channel === 'release' && versionInfo.frontend.channel === 'release' &&
+                versionInfo.backend.current !== versionInfo.frontend.current) {
+                container.appendChild(E('div', { 'style': 'color: orange; margin-top: 8px;' },
+                    '⚠ ' + _('Backend and frontend have different versions. Update both, otherwise changes may not take effect.')));
+            }
+
+            return container;
+        };
 
         // Section, also targeting 'global' but with a UI title for grouping
         s_status = m.section(form.NamedSection, 'global', 'global', _('Service Status & Control'));
@@ -511,17 +555,13 @@ return view.extend({
         o = s_status.option(form.DummyValue, '_health_check', _('')); 
         o.rawhtml = true;
         o.render = function(section_id) {
-            if (!healthCheckData) {
-                return E('div', { 'class': 'cbi-value' }, [
-                    E('label', { 'class': 'cbi-value-title' }, _('Service Status')),
-                    E('div', { 'class': 'cbi-value-field' }, _('Loading health check status...'))
-                ]);
-            }
-
+            return renderLater(_('Service Status'), healthCheckReady, this.renderHealth.bind(this));
+        };
+        o.renderHealth = function() {
             var statusHtml = E('div', { 'class': 'health-status', 'style': 'display: flex; gap: 16px; align-items: center;' });
             
             healthCheckData.details.forEach(function(detail) {
-                var [type, status] = detail.split(':');
+                var [type, status = ''] = detail.split(':');
                 var displayType = type.charAt(0).toUpperCase() + type.slice(1);
                 var icon, color;
                 switch(status.toLowerCase()) {
@@ -564,11 +604,18 @@ return view.extend({
                 );
             });
 
-            return E('div', { 'class': 'cbi-value' }, [
-                E('label', { 'class': 'cbi-value-title' }, _('Service Status')),
-                E('div', { 'class': 'cbi-value-field' }, statusHtml)
-            ]);
+            return statusHtml;
         };
+
+        // The page stays because of the message, so its service status has to be fetched again
+        var healthOption = o;
+        var showFailure = L.bind(function(message) {
+            ui.addNotification(null, E('p', {}, [ message ]), 'error');
+
+            return this.fetchHealthCheck().then(function() {
+                document.querySelector('.health-status')?.replaceWith(healthOption.renderHealth());
+            });
+        }, this);
 
         // Service Control buttons
         o = s_status.option(form.DummyValue, '_buttons', _(''));
@@ -581,36 +628,36 @@ return view.extend({
                     E('button', {
                         'class': buttonStyle + ' cbi-button-apply',
                         'click': ui.createHandlerFn(this, function() {
-                            return (packageInfo ? activateService() : fs.exec_direct('/etc/init.d/qosmate', ['start']))
+                            return startService('start')
                                 .then(function() {
                                     ui.addNotification(null, E('p', _('QoSmate started')), 'success');
                                     window.setTimeout(function() { location.reload(); }, 1000);
                                 })
-                                .catch(function(e) { ui.addNotification(null, E('p', _('Failed to start QoSmate: ') + e), 'error'); });
+                                .catch(function(e) { return showFailure(_('Failed to start QoSmate: ') + e); });
                         })
                     }, _('Start')),
                     ' ',
                     E('button', {
                         'class': buttonStyle + ' cbi-button-neutral',
                         'click': ui.createHandlerFn(this, function() {
-                            return fs.exec_direct('/etc/init.d/qosmate', ['restart'])
+                            return runService('restart')
                                 .then(function() {
                                     ui.addNotification(null, E('p', _('QoSmate restarted')), 'success');
                                     window.setTimeout(function() { location.reload(); }, 1000);
                                 })
-                                .catch(function(e) { ui.addNotification(null, E('p', _('Failed to restart QoSmate: ') + e), 'error'); });
+                                .catch(function(e) { return showFailure(_('Failed to restart QoSmate: ') + e); });
                         })
                     }, _('Restart')),
                     ' ',
                     E('button', {
                         'class': buttonStyle + ' cbi-button-reset',
                         'click': ui.createHandlerFn(this, function() {
-                            return fs.exec_direct('/etc/init.d/qosmate', ['stop'])
+                            return runService('stop')
                                 .then(function() {
                                     ui.addNotification(null, E('p', _('QoSmate stopped')), 'success');
                                     window.setTimeout(function() { location.reload(); }, 1000);
                                 })
-                                .catch(function(e) { ui.addNotification(null, E('p', _('Failed to stop QoSmate: ') + e), 'error'); });
+                                .catch(function(e) { return showFailure(_('Failed to stop QoSmate: ') + e); });
                         })
                     }, _('Stop'))
                 ])
@@ -651,7 +698,7 @@ return view.extend({
 
                                     // a backend without auto_setup_detached prints its usage instead of a path
                                     var run = (outputFile.charAt(0) === '/')
-                                        ? pollAutoSetupOutput(outputFile, 150)
+                                        ? pollOutput(outputFile, /^AUTO_SETUP_DONE/m, 2, showAutoSetupProgress)
                                         : fs.exec_direct('/etc/init.d/qosmate', ['auto_setup_noninteractive', gamingIp])
                                             .then(function(res2) { return fs.read_direct((res2 || '').trim()); });
 
@@ -669,7 +716,7 @@ return view.extend({
                                         ui.addNotification(null, [
                                             E('p', _('Invalid speed test results. Please try again or set values manually.')),
                                             E('pre', { 'style': 'white-space: pre-wrap; max-height: 12em; overflow: auto;' },
-                                                output.trim().split('\n').slice(-10).join('\n'))
+                                                [ output.trim().split('\n').slice(-10).join('\n') ])
                                         ], 'error');
                                         return;
                                         }
@@ -684,7 +731,7 @@ return view.extend({
                                             E('h3', { 'style': 'margin-bottom: 0.5em;' }, _('Speed Test Results')),
                                             E('p', { 'style': 'color: orange; margin-bottom: 1em;' }, _('Note: Router-based speed tests may underestimate actual speeds. For best results, consider running tests from a LAN device and manually entering the values. These results serve as a starting point.')),
                                             warnings.length ? E('div', { 'class': 'alert-message warning', 'style': 'margin-bottom: 1em;' },
-                                                warnings.map(function(line) { return E('p', {}, line.replace(/^Warning: /, '')); })) : '',
+                                                warnings.map(function(line) { return E('p', {}, [ line.replace(/^Warning: /, '') ]); })) : '',
                                             E('div', { 'style': 'display: table; width: 100%;' }, [
                                                 E('div', { 'style': 'display: table-row;' }, [
                                                     E('div', { 'style': 'display: table-cell; padding: 5px; font-weight: bold;' }, _('WAN Interface')),
@@ -737,8 +784,7 @@ return view.extend({
                                                             uci.save()
                                                             .then(() => {
                                                                 // restart does not start a disabled package installation
-                                                                return packageInfo ? activateService()
-                                                                    : fs.exec_direct('/etc/init.d/qosmate', ['restart']);
+                                                                return startService('restart');
                                                             })
                                                             .then(() => {
                                                                 ui.hideModal();
@@ -749,7 +795,7 @@ return view.extend({
                                                             })
                                                             .catch(function(err) {
                                                                 ui.hideModal();
-                                                                ui.addNotification(null, E('p', _('Failed to update settings or restart QoSmate: ') + err), 'error');
+                                                                return showFailure(_('Failed to update settings or restart QoSmate: ') + err);
                                                             });
                                                         }
                                                     })
@@ -978,16 +1024,3 @@ return view.extend({
         return m.render();
     }
 });
-
-function updateQosmate() {
-    // Implement the update logic here
-    ui.showModal(_('Updating QoSmate'), [
-        E('p', { 'class': 'spinning' }, _('Updating QoSmate. Please wait...'))
-    ]);
-
-    // Simulating an update process
-    setTimeout(function() {
-        ui.hideModal();
-        window.location.reload();
-    }, 5000);
-}
