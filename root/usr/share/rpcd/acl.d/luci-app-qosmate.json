@@ -4,35 +4,43 @@
         "read": {
             "ubus": {
                 "luci.qosmate": [ "getConntrackDSCP" ],
-                "luci.qosmate_stats": [ "getStats", "getHistoricalStats", "getRrdData", "getRuleCounters", "getAutorateStats" ],
-                "luci": [ "getInitList", "setInitAction", "getInitActionStatus", "exec" ]
+                "luci.qosmate_stats": [ "getStats", "getHistoricalStats", "getRrdData", "getRuleCounters", "getAutorateStats" ]
             },
-            "uci": [ "qosmate" ],
+            "uci": [ "qosmate", "firewall" ],
             "file": {
-                "/etc/init.d/qosmate": [ "read", "exec" ],
-                "/etc/hotplug.d/iface/13-qosmateHotplug": [ "read" ],
-                "/etc/config/qosmate": [ "read" ],   
+                "/etc/init.d/qosmate check_version": [ "exec" ],
+                "/etc/init.d/qosmate health_check": [ "exec" ],
                 "/tmp/qosmate_auto_setup_output.txt": [ "read" ],
+                "/tmp/qosmate_service_output.txt": [ "read" ],
                 "/etc/qosmate.d/custom_rules.nft": [ "read" ],
                 "/etc/qosmate.d/inline_dscptag.nft": [ "read" ],
                 "/tmp/qosmate_custom_rules_validation.txt": [ "read" ],
-                "/tmp/qosmate_stats_history.json": [ "read" ],
-                "/tmp/qosmate-autorate-state": [ "read" ],
-                "/tmp/qosmate-autorate-history": [ "read" ],
-                "/tmp/qosmate/cake_type": [ "read" ],
-                "/etc/qosmate.d/autorate_hourly.csv": [ "read" ]
+                "/tmp/qosmate/cake_type": [ "read" ]
             }
         },
         "write": {
             "ubus": {
-                "luci": [ "setInitAction", "exec" ]
+                "luci": [ "setInitAction" ]
             },
             "uci": [ "qosmate" ],
             "file": {
-                "/etc/init.d/qosmate": [ "write" ],                   
-                "/etc/hotplug.d/iface/13-qosmateHotplug": [ "write" ],
+                "/etc/init.d/qosmate start": [ "exec" ],
+                "/etc/init.d/qosmate stop": [ "exec" ],
+                "/etc/init.d/qosmate restart": [ "exec" ],
+                "/etc/init.d/qosmate activate": [ "exec" ],
+                "/etc/init.d/qosmate service_detached start": [ "exec" ],
+                "/etc/init.d/qosmate service_detached stop": [ "exec" ],
+                "/etc/init.d/qosmate service_detached restart": [ "exec" ],
+                "/etc/init.d/qosmate service_detached reload": [ "exec" ],
+                "/etc/init.d/qosmate service_detached activate": [ "exec" ],
+                "/etc/init.d/qosmate update *": [ "exec" ],
+                "/etc/init.d/qosmate auto_setup_detached*": [ "exec" ],
+                "/etc/init.d/qosmate auto_setup_noninteractive*": [ "exec" ],
+                "/etc/init.d/qosmate validate_custom_rules*": [ "exec" ],
                 "/etc/qosmate.d/custom_rules.nft": [ "write" ],
-                "/etc/qosmate.d/inline_dscptag.nft": [ "write" ]   
+                "/etc/qosmate.d/inline_dscptag.nft": [ "write" ],
+                "/tmp/qosmate_custom_rules_check.nft": [ "write" ],
+                "/tmp/qosmate_inline_rules_check.nft": [ "write" ]
             }
         }
     }
