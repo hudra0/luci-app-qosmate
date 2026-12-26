@@ -165,6 +165,23 @@ function history_rows(path, fields, since) {
 	return rows;
 }
 
+// The long-term history. It outlives a reboot, so the file holds clock times. The page gets them on
+// the scale of the recent history, as seconds since the router has started.
+function flash_history_rows() {
+	let boot_time = int(match(readfile('/proc/stat'), /btime ([0-9]+)/)[1]);
+	let rows = history_rows(AUTORATE_FLASH_HISTORY, 10, 0);
+	let clock_rows = filter(rows, (row) => row[0] > 1000000000);
+
+	// Older versions wrote uptimes, which lose their meaning with a reboot
+	if (length(clock_rows) && clock_rows[0][0] < boot_time)
+		rows = clock_rows;
+
+	for (let row in clock_rows)
+		row[0] -= boot_time;
+
+	return rows;
+}
+
 // Current state, config and history of autorate
 // since: timestamp of the last history row the page has, 0 for all rows
 // flash: 0 to leave out the long-term history
@@ -207,7 +224,7 @@ function get_autorate_stats(args) {
 
 	// [[ts,avg_ul,avg_dl,avg_a_ul,avg_a_dl,avg_lat,max_lat,avg_bl,avg_ulp,avg_dlp], ...] (30 days, 10-min buckets)
 	if (args.flash != 0)
-		stats.flash_history = history_rows(AUTORATE_FLASH_HISTORY, 10, 0);
+		stats.flash_history = flash_history_rows();
 
 	// The timestamps are uptimes: a page that asks for a later one has rows from before a reboot
 	let since = uint(args.since);
