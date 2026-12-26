@@ -2,6 +2,7 @@
     "luci-app-qosmate": {
         "description": "Grant access to QoSmate configuration",
         "read": {
+            "cgi-io": [ "download" ],
             "ubus": {
                 "luci.qosmate": [ "getConntrackDSCP" ],
                 "luci.qosmate_stats": [ "getStats", "getHistoricalStats", "getRrdData", "getRuleCounters", "getAutorateStats" ]
@@ -15,7 +16,8 @@
                 "/etc/qosmate.d/custom_rules.nft": [ "read" ],
                 "/etc/qosmate.d/inline_dscptag.nft": [ "read" ],
                 "/tmp/qosmate_custom_rules_validation.txt": [ "read" ],
-                "/tmp/qosmate/cake_type": [ "read" ]
+                "/tmp/qosmate/cake_type": [ "read" ],
+                "/proc/net/nf_conntrack": [ "read" ]
             }
         },
         "write": {

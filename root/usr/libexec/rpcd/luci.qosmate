@@ -1,6 +1,11 @@
 #!/usr/bin/env lua
+-- The Connections page reads the table itself. This script stays for an older page in a browser's
+-- cache, and because an installed updater aborts if a file of its list is missing.
 
 local jsonc = require "luci.jsonc"
+
+-- ubusd disconnects rpcd if an answer exceeds 1 MiB, and a connection takes up to 560 bytes
+local MAX_LISTED = 1500
 
 -- Parse a single connection line from nf_conntrack
 local function parse_connection(line)
@@ -96,7 +101,7 @@ local function get_connections(max_connections)
     end)
 
     -- Determine max_entries based on system load (only if no manual limit)
-    local max_entries = #conn_list
+    local max_entries = math.min(MAX_LISTED, #conn_list)
     if max_connections == 0 then
         local load_avg = io.open("/proc/loadavg"):read("*a")
         local load1 = tonumber(load_avg:match("^(%d+%.%d+)")) or 0

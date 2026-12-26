@@ -1,18 +1,15 @@
 'use strict';
 'require view';
-'require rpc';
+'require fs';
 'require uci';
-
-var callQoSmateConntrackDSCP = rpc.declare({
-    object: 'luci.qosmate',
-    method: 'getConntrackDSCP',
-    params: [ 'max_connections' ],
-    expect: { }
-});
 
 // The limit only concerns this page, so each browser remembers its own. MAX_CONNECTIONS in the
 // config is the default.
 var LIMIT_KEY = 'qosmate.max_connections';
+
+// Drawing thousands of rows blocks the browser for seconds, so the table grows by this many rows
+// whenever its end is reached
+var ROWS_PER_STEP = 500;
 
 function getStoredLimit() {
     var limit = parseInt(window.localStorage.getItem(LIMIT_KEY), 10);
@@ -58,6 +55,54 @@ var convertToKbps = function(bytesPerSecond) {
     return (bytesPerSecond * 8 / 1000).toFixed(2) + ' Kbit/s';
 };
 
+function parseConnection(line) {
+    var match = line.match(/^ipv[46]\s+\d+\s+(\w+)/);
+    if (!match)
+        return null;
+
+    // Addresses, ports and counters come twice: the original direction first, then the reply
+    var original = {}, reply = {};
+    line.split(' ').forEach(function(field) {
+        var pair = field.split('=');
+        if (pair.length == 2) {
+            var direction = pair[0] in original ? reply : original;
+            direction[pair[0]] = pair[1];
+        }
+    });
+
+    return {
+        protocol: match[1],
+        src: original.src,
+        dst: original.dst,
+        sport: original.sport || '-',
+        dport: original.dport || '-',
+        out_packets: +original.packets || 0,
+        out_bytes: +original.bytes || 0,
+        in_packets: +reply.packets || 0,
+        in_bytes: +reply.bytes || 0,
+        dscp: +original.mark || 0
+    };
+}
+
+function connectionKey(conn) {
+    return [ conn.protocol, conn.src, conn.sport, conn.dst, conn.dport ].join(' ');
+}
+
+// Reads the table past ubus. ubusd disconnects rpcd if an answer exceeds 1 MiB, which about 2000
+// connections do, and nobody can log in to LuCI any more.
+function readConnections() {
+    return fs.read_direct('/proc/net/nf_conntrack').then(function(table) {
+        // Pings between the same two hosts only differ in their id and share one row
+        var connections = {};
+        table.split('\n').forEach(function(line) {
+            var conn = parseConnection(line);
+            if (conn)
+                connections[connectionKey(conn)] = conn;
+        });
+        return Object.values(connections);
+    });
+}
+
 return view.extend({
     pollInterval: 1,
     connections: [],
@@ -69,6 +114,9 @@ return view.extend({
     lastUpdateTime: 0,
     autoRefresh: true,
     refreshTimeout: null,
+    filterTimeout: null,
+    drawnRows: ROWS_PER_STEP,
+    moreRows: false,
 
     load: function() {
         return uci.load('qosmate');
@@ -88,7 +136,10 @@ return view.extend({
 
         filterInput.addEventListener('input', function(ev) {
             view.filter = ev.target.value.toLowerCase();
-            view.renderTable();
+            view.drawnRows = ROWS_PER_STEP;
+            // Draws once after the last letter, because a long table can't keep up with typing
+            clearTimeout(view.filterTimeout);
+            view.filterTimeout = setTimeout(view.renderTable, 200);
         });
 
         // Create connection limit dropdown
@@ -98,7 +149,7 @@ return view.extend({
             'change': function(ev) {
                 view.maxConnections = parseInt(ev.target.value, 10);
                 window.localStorage.setItem(LIMIT_KEY, view.maxConnections);
-                refreshConnections(view);
+                view.renderTable();
             }
         }, [
             E('option', { 'value': '0' }, _('Unlimited')),
@@ -119,15 +170,9 @@ return view.extend({
             'style': 'background-color: #fff3cd; color: #856404; padding: 10px; margin: 10px 0; border-radius: 5px; display: none;'
         });
 
-        view.updateLimitWarning = function(maxConnections, listed, total) {
-            var text = '';
-            if (maxConnections > 0)
-                text = _('Limited to %d connections. Some connections may not be shown.').format(maxConnections);
-            else if (listed < total)
-                text = _('The router is busy: only the %d largest of %d connections are shown.').format(listed, total);
-
-            limitWarning.textContent = '⚠️ ' + text;
-            limitWarning.style.display = text ? 'block' : 'none';
+        view.updateLimitWarning = function(limit, matching) {
+            limitWarning.textContent = '⚠️ ' + _('Only the first %d of %d connections are shown. Use the filter to find others.').format(limit, matching);
+            limitWarning.style.display = matching > limit ? 'block' : 'none';
         };
 
         var table = E('table', { 'class': 'table cbi-section-table', 'id': 'qosmate_connections' }, [
@@ -144,7 +189,18 @@ return view.extend({
             ])
         ]);
 
+        // Adds rows when the end of the table comes into view. The observer can report late, when there
+        // are new rows already, so this asks for the position itself.
+        var tableEnd = E('div');
+        new IntersectionObserver(function() {
+            if (view.moreRows && tableEnd.getBoundingClientRect().top < window.innerHeight) {
+                view.drawnRows += ROWS_PER_STEP;
+                view.renderTable();
+            }
+        }).observe(tableEnd);
+
         view.showErrorMessage = function(message) {
+            view.moreRows = false;
             // Clear table and show error message
             while (table.rows.length > 1) {
                 table.deleteRow(1);
@@ -166,7 +222,7 @@ return view.extend({
             view.connectionHistory = {};
 
             connections.forEach(function(conn) {
-                var key = conn.layer3 + conn.protocol + conn.src + conn.sport + conn.dst + conn.dport;
+                var key = connectionKey(conn);
                 var lastConn = previousHistory[key];
 
                 if (lastConn) {
@@ -248,6 +304,9 @@ return view.extend({
                     table.deleteRow(1);
                 }
 
+                var limit = view.maxConnections || Infinity;
+                var matching = 0;
+
                 connections.sort(view.sortFunction.bind(view));
             
                 connections.forEach(function(conn) {
@@ -277,6 +336,13 @@ return view.extend({
                             return;
                         }
                     }
+
+                    // The filter searches all connections, the limit only concerns the rows
+                    matching++;
+                    if (matching > Math.min(limit, view.drawnRows)) {
+                        return;
+                    }
+
                     var srcFull = conn.src + ':' + (conn.sport || '-');
                     var dstFull = conn.dst + ':' + (conn.dport || '-');
                     
@@ -322,6 +388,9 @@ return view.extend({
                         )
                     ]));
                 });
+
+                view.moreRows = Math.min(limit, matching) > view.drawnRows;
+                view.updateLimitWarning(limit, matching);
                 view.updateSortIndicators();
                 
                 // Update connection count display
@@ -331,13 +400,7 @@ return view.extend({
             } catch (e) {
                 console.error('Error updating table:', e);
                 // Show error message instead of crashing
-                while (table.rows.length > 1) {
-                    table.deleteRow(1);
-                }
-                table.appendChild(E('tr', { 'class': 'tr' }, [
-                    E('td', { 'class': 'td', 'colspan': '9', 'style': 'text-align: center; color: red;' }, 
-                        _('Error displaying connections. System may be overloaded.'))
-                ]));
+                view.showErrorMessage(_('Error displaying connections. System may be overloaded.'));
                 
                 // Update connection count display for error case
                 if (connectionCountDisplay) {
@@ -466,7 +529,8 @@ return view.extend({
             ]),
             E('div', { 'class': 'cbi-section' }, [
                 E('div', { 'class': 'cbi-section-node' }, [
-                    table
+                    table,
+                    tableEnd
                 ])
             ])
         ]);
@@ -549,19 +613,13 @@ return view.extend({
 function refreshConnections(view) {
     var startTime = Date.now();
 
-    return callQoSmateConntrackDSCP(view.maxConnections).then(function(result) {
-        if (result && result.connections) {
-            view.updateConnections(Object.values(result.connections));
-            view.updateLimitWarning(result.max_connections || 0, result.listed, result.total);
-        } else {
-            console.warn('Invalid data received:', result);
-            // Show error message to user
-            view.showErrorMessage(_('No connection data received'));
-        }
-    }).catch(function(error) {
+    return readConnections().then(view.updateConnections).catch(function(error) {
         console.error('Polling error:', error);
-        // Show error message to user instead of keeping old data
-        view.showErrorMessage(_('Connection error - check network'));
+        // Show error message to user instead of keeping old data. LuCI loads permissions at login, so
+        // access is also denied to a session that is older than the installed version.
+        view.showErrorMessage(error.name == 'PermissionError'
+            ? _('Access denied. Please log in again.')
+            : _('Connection error - check network'));
     }).then(function() {
         return Date.now() - startTime;
     });
