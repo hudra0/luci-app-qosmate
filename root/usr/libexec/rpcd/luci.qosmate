@@ -1,163 +1,116 @@
-#!/usr/bin/env lua
--- The Connections page reads the table itself. This script stays for an older page in a browser's
--- cache, and because an installed updater aborts if a file of its list is missing.
+#!/usr/bin/env ucode
 
-local jsonc = require "luci.jsonc"
+// The Connections page reads the table itself. This script stays for an older page in a browser's
+// cache, and because an installed updater aborts if a file of its list is missing.
 
--- ubusd disconnects rpcd if an answer exceeds 1 MiB, and a connection takes up to 560 bytes
-local MAX_LISTED = 1500
+'use strict';
 
--- Parse a single connection line from nf_conntrack
-local function parse_connection(line)
-    local conn = {}
-    conn.layer3, conn.layer4, conn.protocol, conn.timeout = line:match("(%w+)%s+(%d+)%s+(%w+)%s+(%d+)")
-    if not (conn.layer3 and conn.layer4 and conn.protocol and conn.timeout) then
-        return nil
-    end
+import { open, readfile, stdin } from 'fs';
+import { cursor } from 'uci';
 
-    if conn.protocol == "icmp" or conn.protocol == "icmpv6" then
-        -- Handle ICMP and ICMPv6 protocols
-        conn.src, conn.dst, conn.type, conn.code, conn.id = 
-            line:match("src=(%S+)%s+dst=(%S+)%s+type=(%d+)%s+code=(%d+)%s+id=(%d+)")
-        -- The first direction is the original one, as below
-        local packets1, bytes1, packets2, bytes2 =
-            line:match("packets=(%d+)%s+bytes=(%d+).*packets=(%d+)%s+bytes=(%d+)")
-        conn.out_packets, conn.in_packets = tonumber(packets1), tonumber(packets2)
-        conn.out_bytes, conn.in_bytes = tonumber(bytes1), tonumber(bytes2)
-        conn.sport, conn.dport = "-", "-"  -- ICMP doesn't use ports
-    else
-        -- Handle other protocols (e.g., TCP, UDP)
-        local src1, dst1, sport1, dport1, packets1, bytes1,
-              src2, dst2, sport2, dport2, packets2, bytes2 = 
-            line:match("src=(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)%s+packets=(%d+)%s+bytes=(%d+).*src=(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)%s+packets=(%d+)%s+bytes=(%d+)")
-        
-        -- Always use the first direction as the original
-        conn.src, conn.dst, conn.sport, conn.dport = src1, dst1, sport1, dport1
-        conn.out_packets, conn.in_packets = tonumber(packets1), tonumber(packets2)
-        conn.out_bytes, conn.in_bytes = tonumber(bytes1), tonumber(bytes2)
-    end
+// ubusd disconnects rpcd if an answer exceeds 1 MiB, and a connection takes up to 560 bytes
+const MAX_LISTED = 1500;
 
-    if not (conn.src and conn.dst) then
-        return nil
-    end
+// Parse a single connection line from nf_conntrack
+function parse_connection(line) {
+	// Cutting the line at known places takes a fraction of the time of a regular expression
+	let parts = split(line, ' src=');
 
-    -- Extract additional connection information
-    conn.dscp = math.floor(tonumber(line:match("mark=(%d+)") or "0"))
-    conn.use = tonumber(line:match("use=(%d+)") or "0")
-    conn.timeout = tonumber(conn.timeout) or 0
+	if (length(parts) != 3)
+		return null;
 
-    -- Determine connection state
-    if line:match("%[ASSURED%]") then
-        conn.state = "ASSURED"
-    elseif line:match("%[UNREPLIED%]") then
-        conn.state = "UNREPLIED"
-    else
-        conn.state = "UNKNOWN"
-    end
+	let head = filter(split(parts[0], ' '), length);
+	let original = split(parts[1], ' '), reply = split(parts[2], ' ');
+	let conn = {
+		layer3: head[0],
+		layer4: head[3],
+		protocol: head[2],
+		timeout: int(head[4]), // an offloaded connection has none
+		state: index(line, '[ASSURED]') > 0 ? 'ASSURED' : index(line, '[UNREPLIED]') > 0 ? 'UNREPLIED' : 'UNKNOWN',
+		src: original[0],
+		dst: substr(original[1], 4)
+	};
+	let counters;
 
-    return conn
-end
+	if (conn.protocol == 'icmp' || conn.protocol == 'icmpv6') {
+		conn.sport = conn.dport = '-';
+		conn.type = substr(original[2], 5);
+		conn.code = substr(original[3], 5);
+		conn.id = substr(original[4], 3);
+		counters = 5;
+	}
+	else if (index(original[2], 'sport=') == 0) {
+		conn.sport = substr(original[2], 6);
+		conn.dport = substr(original[3], 6);
+		counters = 4;
+	}
+	else {
+		return null;
+	}
 
--- Retrieve all current connections from nf_conntrack
--- max_connections: number of connections to read, 0 for all, nil for the configured default
-local function get_connections(max_connections)
-    local conn_list = {}
-    
-    if not max_connections then
-        local config = io.popen("uci get qosmate.advanced.MAX_CONNECTIONS 2>/dev/null")
-        if config then
-            max_connections = tonumber(config:read("*line") or "")
-            config:close()
-        end
-        max_connections = max_connections or 0
-    end
-    
-    local f = io.open("/proc/net/nf_conntrack", "r")
-    if not f then
-        return {}, max_connections, 0, 0
-    end
+	conn.out_packets = int(substr(original[counters], 8)) || 0;
+	conn.out_bytes = int(substr(original[counters + 1], 6)) || 0;
+	conn.in_packets = int(substr(reply[counters], 8)) || 0;
+	conn.in_bytes = int(substr(reply[counters + 1], 6)) || 0;
+	conn.total_bytes = conn.in_bytes + conn.out_bytes;
+	conn.dscp = int(split(parts[2], ' mark=')[1]) || 0;
+	conn.use = int(split(parts[2], ' use=')[1]) || 0;
 
-    local count = 0
-    
-    -- Read connections from nf_conntrack (with early exit if limited)
-    for line in f:lines() do
-        -- Early exit if we have a limit and reached it
-        if max_connections > 0 and count >= max_connections then
-            break
-        end
-        
-        local conn = parse_connection(line)
-        if conn then
-            conn.total_bytes = (conn.in_bytes or 0) + (conn.out_bytes or 0)
-            table.insert(conn_list, conn)
-            count = count + 1
-        end
-    end
-    f:close()
-
-    -- Sort only the connections we actually loaded
-    table.sort(conn_list, function(a, b)
-        return a.total_bytes > b.total_bytes
-    end)
-
-    -- Determine max_entries based on system load (only if no manual limit)
-    local max_entries = math.min(MAX_LISTED, #conn_list)
-    if max_connections == 0 then
-        local load_avg = io.open("/proc/loadavg"):read("*a")
-        local load1 = tonumber(load_avg:match("^(%d+%.%d+)")) or 0
-        
-        -- Apply load-based limits only if no manual limit
-        if load1 > 2.0 then
-            max_entries = math.min(100, #conn_list)
-        elseif load1 > 1.5 then
-            max_entries = math.min(500, #conn_list)
-        elseif load1 > 0.8 then
-            max_entries = math.min(1000, #conn_list)
-        end
-    end
-
-    -- Final connections table
-    local connections = {}
-    for i = 1, max_entries do
-        local conn = conn_list[i]
-        if not conn then break end
-        local key = string.format("%s:%s:%s:%s:%s:%s",
-            conn.layer3, conn.protocol, conn.src, conn.sport, conn.dst, conn.dport)
-        connections[key] = conn
-    end
-
-    return connections, max_connections, max_entries, #conn_list
-end
-
--- Define RPC methods
-local methods = {
-    getConntrackDSCP = {
-        args = { max_connections = 0 },
-        call = function(args)
-            local connections, max_connections, listed, total = get_connections(args and tonumber(args.max_connections))
-            return {result = jsonc.stringify({
-                connections = connections, max_connections = max_connections, listed = listed, total = total
-            })}
-        end
-    }
+	return conn;
 }
 
--- Handle RPC calls
-if arg[1] == "list" then
-    local rv = {}
-    for _, v in pairs(methods) do
-        rv[_] = v.args or {}
-    end
-    print((jsonc.stringify(rv):gsub(":%[%]", ":{}")))
-elseif arg[1] == "call" then
-    local args = jsonc.parse(io.stdin:read("*a"))
-    local method = methods[arg[2]]
-    if method then
-        local result = method.call(args)
-        print(result.result)
-        os.exit(result.code or 0)
-    else
-        print(jsonc.stringify({error = "Method not found"}))
-        os.exit(1)
-    end
-end
+// Retrieve all current connections from nf_conntrack
+// max_connections: number of connections to read, 0 for all, null for the configured default
+function get_connections(max_connections) {
+	max_connections = int(max_connections ?? cursor().get('qosmate', 'advanced', 'MAX_CONNECTIONS')) || 0;
+
+	let conn_list = [];
+	let table = open('/proc/net/nf_conntrack');
+
+	for (let line = table?.read('line'); length(line); line = table.read('line')) {
+		let conn = parse_connection(rtrim(line));
+
+		if (conn)
+			push(conn_list, conn);
+
+		if (max_connections > 0 && length(conn_list) >= max_connections)
+			break;
+	}
+
+	table?.close();
+
+	// Without a manual limit, a loaded router lists fewer connections
+	let listed = MAX_LISTED;
+
+	if (max_connections == 0) {
+		let load = +split(readfile('/proc/loadavg'), ' ')[0];
+
+		if (load > 2.0)
+			listed = 100;
+		else if (load > 1.5)
+			listed = 500;
+		else if (load > 0.8)
+			listed = 1000;
+	}
+
+	let total = length(conn_list);
+
+	if (total > listed)
+		conn_list = slice(sort(conn_list, (a, b) => b.total_bytes - a.total_bytes), 0, listed);
+
+	let connections = {};
+
+	for (let conn in conn_list)
+		connections[join(':', [ conn.layer3, conn.protocol, conn.src, conn.sport, conn.dst, conn.dport ])] = conn;
+
+	return { connections, max_connections, listed: length(conn_list), total };
+}
+
+if (ARGV[0] == 'list') {
+	printf('%J\n', { getConntrackDSCP: { max_connections: 0 } });
+}
+else if (ARGV[0] == 'call') {
+	let args = json(stdin.read('all') || '{}');
+
+	printf('%J\n', ARGV[1] == 'getConntrackDSCP' ? get_connections(args.max_connections) : { error: 'Method not found' });
+}

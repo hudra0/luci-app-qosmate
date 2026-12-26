@@ -18,7 +18,7 @@ define Package/luci-app-qosmate
   TITLE:=LuCI interface for QoSmate
   PKGARCH:=all
   URL:=https://github.com/hudra0/luci-app-qosmate
-  DEPENDS:=+qosmate +luci-base +luci-lib-jsonc +lua +jq
+  DEPENDS:=+qosmate +luci-base
   EXTRA_DEPENDS:=qosmate (>=$(PKG_VERSION))
 endef
 

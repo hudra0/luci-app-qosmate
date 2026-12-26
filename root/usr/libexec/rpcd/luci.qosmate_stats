@@ -1,244 +1,245 @@
-#!/bin/sh
+#!/usr/bin/env ucode
 
-# QoSmate Statistics Backend for LuCI
-# shellcheck disable=SC3043,SC1091,SC2016
+// Statistics for the pages of QoSmate
 
-. /lib/functions.sh
+'use strict';
 
-AUTORATE_STATE=/tmp/qosmate-autorate-state
-AUTORATE_HISTORY=/tmp/qosmate-autorate-history
-AUTORATE_FLASH_HISTORY=/etc/qosmate.d/autorate_hourly.csv
+import { popen, readfile, stdin } from 'fs';
+import { cursor } from 'uci';
 
-# Make variables safe for JSON number fields: whatever is no unsigned integer becomes 0
-# 1 and following - names of the variables
-fix_uints() {
-    local var val
-    for var in "$@"; do
-        eval "val=\"\${$var}\""
-        case "$val" in ''|*[!0-9]*) eval "$var=0"; esac
-    done
+const AUTORATE_STATE = '/tmp/qosmate-autorate-state';
+const AUTORATE_HISTORY = '/tmp/qosmate-autorate-history';
+const AUTORATE_FLASH_HISTORY = '/etc/qosmate.d/autorate_hourly.csv';
+
+const uci = cursor();
+
+function get_option(section, name, fallback) {
+	return uci.get('qosmate', section, name) ?? fallback;
 }
 
-# Statistics of the qdiscs qosmate has set up, limited to what the page shows
-get_stats() {
-    local root_qdisc wan gameqdisc prio_ingress prio_egress
+// Whatever is no positive number counts as 0
+function uint(value) {
+	let number = int(value);
 
-    config_load qosmate
-    config_get root_qdisc settings ROOT_QDISC hfsc
-    config_get wan settings WAN eth1
-    config_get gameqdisc hfsc gameqdisc pfifo
-    config_get prio_ingress cake PRIORITY_QUEUE_INGRESS diffserv4
-    config_get prio_egress cake PRIORITY_QUEUE_EGRESS diffserv4
-
-    # tc prints the options of hfsc as '{default 0x13 }', which is no valid JSON
-    { tc -s -j qdisc show 2>/dev/null || echo '[]'; } |
-    sed 's/\("kind":"hfsc",[^{]*"options":\){[^}]*}/\1{}/g' |
-    jq -c --arg root "$root_qdisc" --arg wan "$wan" --arg gameqdisc "$gameqdisc" \
-        --arg prio_ingress "$prio_ingress" --arg prio_egress "$prio_egress" '
-        # The tins of one or more cake qdiscs. cake_mq runs one cake per transmit queue: their
-        # counters are summed up and the worst delay counts. Each queue only knows the thresholds
-        # of its current share, $rate is the bandwidth of all of them.
-        def cake($rate):
-            map(select(.kind == "cake" and .tins)) |
-            if length == 0 then {} else
-                (max_by(.tins | map(.threshold_rate) | max)) as $ref |
-                ($ref.tins | map(.threshold_rate) | max) as $share |
-                (if ($rate | type) == "number" and $share > 0 then $rate / $share else 1 end) as $factor |
-                map(.tins) as $queues |
-                {
-                    options: {diffserv: .[0].options.diffserv},
-                    tins: [range($ref.tins | length) as $i | ($queues | map(.[$i])) as $t | {
-                        threshold_rate: ($ref.tins[$i].threshold_rate * $factor + 0.5 | floor),
-                        target_us: ($t | map(.target_us) | max),
-                        interval_us: ($t | map(.interval_us) | max),
-                        peak_delay_us: ($t | map(.peak_delay_us) | max),
-                        avg_delay_us: ($t | map(.avg_delay_us) | max),
-                        base_delay_us: ($t | map(.base_delay_us) | max),
-                        sent_bytes: ($t | map(.sent_bytes) | add),
-                        sent_packets: ($t | map(.sent_packets) | add),
-                        drops: ($t | map(.drops) | add),
-                        ecn_mark: ($t | map(.ecn_mark) | add)
-                    }]
-                }
-            end;
-        def root_cake: cake(map(select(.kind == "cake_mq")) | .[0].options.bandwidth);
-        def class_cake: map(select(.parent == "1:13" or .parent == "1:13:")) | cake(null);
-        def leaves: map(select((.parent // "") | startswith("1:1")) | {parent, bytes, packets, drops, overlimits});
-
-        map(select(.dev == $wan)) as $egress | map(select(.dev == "ifb-" + $wan)) as $ingress |
-        {root_qdisc: $root, wan_interface: $wan} +
-        if $root == "cake" then {
-            priority_queue_ingress: $prio_ingress,
-            priority_queue_egress: $prio_egress,
-            cake_egress: ($egress | root_cake),
-            cake_ingress: ($ingress | root_cake)
-        } else {
-            gameqdisc: $gameqdisc,
-            egress_leaf_qdiscs: ($egress | leaves),
-            ingress_leaf_qdiscs: ($ingress | leaves)
-        } + if $root == "hybrid" then {
-            hybrid_cake_egress: ($egress | class_cake),
-            hybrid_cake_ingress: ($ingress | class_cake)
-        } else {} end end' 2>/dev/null || echo '{}'
+	return number > 0 ? number : 0;
 }
 
-# Prints a history file as JSON arrays
-# 1 - file
-# 2 - number of fields
-# 3 - (optional) only the rows after this timestamp
-history_rows() {
-    if [ -s "$1" ]; then
-        awk -F',' -v fields="$2" -v since="${3:-0}" '
-            BEGIN { printf "[" }
-            $1 + 0 > since || !since {
-                row = $0
-                # Field by field is slow, so only for rows that are not plain numbers
-                if (NF != fields || row !~ /^[0-9]+(,[0-9]+)*$/) {
-                    row = ""
-                    for (i = 1; i <= fields; i++) {
-                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
-                        row = row (i > 1 ? "," : "") ($i ~ /^[0-9]+$/ ? $i : 0)
-                    }
-                }
-                printf "%s[%s]", (rows++ ? "," : ""), row
-            }
-            END { printf "]" }' "$1"
-    else
-        printf '[]'
-    fi
+function read_output(command) {
+	let pipe = popen(command);
+	let output = pipe?.read('all');
+
+	pipe?.close();
+
+	return output;
 }
 
-# Current state, config and history of autorate
-# 1 - timestamp of the last history row the page has, 0 for all rows
-# 2 - 0 to leave out the long-term history
-get_autorate_stats() {
-    local since="$1" with_flash="$2" enabled
-
-    config_load qosmate
-    config_get enabled autorate enabled "0"
-    
-    if [ "$enabled" != "1" ]; then
-        echo '{"autorate_enabled":false}'
-        return
-    fi
-    
-    # Read current state from daemon's state file
-    local key val ul_rate='' dl_rate='' achieved_ul='' achieved_dl='' latency='' baseline='' ul_load_pct='' dl_load_pct=''
-    if [ -f "$AUTORATE_STATE" ]; then
-        while IFS='=' read -r key val; do
-            case "$key" in
-                ul_rate) ul_rate="$val" ;;
-                dl_rate) dl_rate="$val" ;;
-                achieved_ul) achieved_ul="$val" ;;
-                achieved_dl) achieved_dl="$val" ;;
-                latency) latency="$val" ;;
-                baseline) baseline="$val" ;;
-                ul_load_pct) ul_load_pct="$val" ;;
-                dl_load_pct) dl_load_pct="$val" ;;
-            esac
-        done < "$AUTORATE_STATE"
-    fi
-    
-    # Read config values (replicate defaults from autorate daemon)
-    local uprate downrate base_ul base_dl min_ul min_dl max_ul max_dl dec_thr inc_thr
-    config_get uprate settings UPRATE "0"
-    config_get downrate settings DOWNRATE "0"
-    config_get base_ul autorate base_ul_rate "$uprate"
-    config_get base_dl autorate base_dl_rate "$downrate"
-    config_get min_ul autorate min_ul_rate "$((uprate * 25 / 100))"
-    config_get min_dl autorate min_dl_rate "$((downrate * 25 / 100))"
-    config_get max_ul autorate max_ul_rate "$((uprate * 105 / 100))"
-    config_get max_dl autorate max_dl_rate "$((downrate * 105 / 100))"
-    config_get dec_thr autorate latency_decrease_threshold "10"
-    config_get inc_thr autorate latency_increase_threshold "5"
-
-    # The timestamps are uptimes: with a later one than the newest row, the page has rows from
-    # before a reboot
-    local newest
-    newest="$(tail -n 1 "$AUTORATE_HISTORY" 2>/dev/null)"
-    newest="${newest%%,*}"
-    fix_uints since newest
-    [ "$newest" -ge "$since" ] || since=0
-
-    # Latencies and thresholds are in tenths of ms (the daemon's internal format)
-    # history: [[ts,ul,dl,a_ul,a_dl,lat,bl,ulp,dlp], ...] (60 min, 2s resolution)
-    # flash_history: [[ts,avg_ul,avg_dl,avg_a_ul,avg_a_dl,avg_lat,max_lat,avg_bl,avg_ulp,avg_dlp], ...] (30 days, 10-min buckets)
-    dec_thr=$((dec_thr * 10)) inc_thr=$((inc_thr * 10))
-    fix_uints ul_rate dl_rate achieved_ul achieved_dl latency baseline ul_load_pct dl_load_pct \
-        base_ul base_dl min_ul min_dl max_ul max_dl dec_thr inc_thr
-    printf '{"autorate_enabled":true,"current":{"ul_rate":%s,"dl_rate":%s,"achieved_ul":%s,"achieved_dl":%s,"latency":%s,"baseline":%s,"ul_load_pct":%s,"dl_load_pct":%s},' \
-        "$ul_rate" "$dl_rate" "$achieved_ul" "$achieved_dl" "$latency" "$baseline" "$ul_load_pct" "$dl_load_pct"
-    printf '"config":{"base_ul":%s,"base_dl":%s,"min_ul":%s,"min_dl":%s,"max_ul":%s,"max_dl":%s,"decrease_threshold":%s,"increase_threshold":%s},' \
-        "$base_ul" "$base_dl" "$min_ul" "$min_dl" "$max_ul" "$max_dl" "$dec_thr" "$inc_thr"
-    if [ "$with_flash" != 0 ]; then
-        printf '"flash_history":'
-        history_rows "$AUTORATE_FLASH_HISTORY" 10
-        printf ','
-    fi
-    printf '"history":'
-    history_rows "$AUTORATE_HISTORY" 9 "$since"
-    printf '}\n'
+// null if the text is no valid JSON
+function parse_json(text) {
+	try {
+		return json(text);
+	}
+	catch (e) {
+		return null;
+	}
 }
 
-# Counters of the rules, IPv4 and IPv6 added up per rule name
-get_rule_counters() {
-    local counters
-    # -t leaves out the elements of the sets, which can be thousands
-    counters=$(nft -j -t list table inet dscptag 2>/dev/null | jq -c '
-        {rule_counters: [
-            .nftables[].rule |
-            select(. != null and .comment != null) |
-            select(.comment | startswith("ipv4_") or startswith("ipv6_")) |
-            ([.expr[].counter | select(. != null)][0]) as $counter |
-            select($counter != null) |
-            {rule_name: .comment[5:], v6: (.comment | startswith("ipv6_")), packets: ($counter.packets // 0), bytes: ($counter.bytes // 0)}
-        ] | group_by(.rule_name) | map({
-            rule_name: .[0].rule_name,
-            total_packets: (map(.packets) | add),
-            total_bytes: (map(.bytes) | add),
-            ipv4_packets: (map(select(.v6 | not) | .packets) | add // 0),
-            ipv6_packets: (map(select(.v6) | .packets) | add // 0)
-        })}' 2>/dev/null)
-    [ -n "$counters" ] || counters='{"rule_counters":[]}'
-    printf '%s\n' "$counters"
+// The tins of one or more cake qdiscs. cake_mq runs one cake per transmit queue: their counters are
+// summed up and the worst delay counts. Each queue only knows the thresholds of its current share,
+// `bandwidth` is that of all of them.
+function cake_tins(qdiscs, bandwidth) {
+	let queues = filter(qdiscs, (qdisc) => qdisc.kind == 'cake' && qdisc.tins);
+
+	if (!length(queues))
+		return {};
+
+	let share = (queue) => max(...map(queue.tins, (tin) => tin.threshold_rate));
+	let largest = queues[0];
+
+	for (let queue in queues)
+		if (share(queue) > share(largest))
+			largest = queue;
+
+	let factor = (type(bandwidth) == 'int' && share(largest) > 0) ? 1.0 * bandwidth / share(largest) : 1;
+
+	return {
+		options: { diffserv: queues[0].options.diffserv },
+		tins: map(largest.tins, (tin, i) => {
+			let result = { threshold_rate: int(tin.threshold_rate * factor + 0.5) };
+
+			for (let name in [ 'target_us', 'interval_us', 'peak_delay_us', 'avg_delay_us', 'base_delay_us' ])
+				result[name] = max(...map(queues, (queue) => queue.tins[i]?.[name]));
+
+			for (let name in [ 'sent_bytes', 'sent_packets', 'drops', 'ecn_mark' ]) {
+				result[name] = 0;
+
+				for (let queue in queues)
+					result[name] += queue.tins[i]?.[name];
+			}
+
+			return result;
+		})
+	};
 }
 
-# Function to handle the call command
-handle_call() {
-    local args since='' flash=''
-    args="$(cat)"
+// Statistics of the qdiscs qosmate has set up, limited to what the page shows
+function get_stats() {
+	let root_qdisc = get_option('settings', 'ROOT_QDISC', 'hfsc');
+	let wan = get_option('settings', 'WAN', 'eth1');
+	let stats = { root_qdisc, wan_interface: wan };
 
-    case "$1" in
-        getStats)
-            get_stats
-            ;;
-        getRuleCounters)
-            get_rule_counters
-            ;;
-        getAutorateStats)
-            eval "$(jsonfilter -s "$args" -e 'since=@.since' -e 'flash=@.flash' 2>/dev/null)"
-            get_autorate_stats "$since" "${flash:-1}"
-            ;;
-        getHistoricalStats|getRrdData)
-            # Placeholders without data. A page the browser has cached still calls them.
-            echo '{}'
-            ;;
-        *)
-            echo '{"error": "Method not found"}'
-            ;;
-    esac
+	if (root_qdisc == 'cake') {
+		stats.priority_queue_ingress = get_option('cake', 'PRIORITY_QUEUE_INGRESS', 'diffserv4');
+		stats.priority_queue_egress = get_option('cake', 'PRIORITY_QUEUE_EGRESS', 'diffserv4');
+	}
+	else {
+		stats.gameqdisc = get_option('hfsc', 'gameqdisc', 'pfifo');
+	}
+
+	// tc prints the options of hfsc as '{default 0x13 }', which is no valid JSON
+	let qdiscs = parse_json(replace(read_output('tc -s -j qdisc show 2>/dev/null'),
+		/("kind":"hfsc",[^{]*"options":)\{[^}]*\}/g, '$1{}')) ?? [];
+
+	for (let direction, device in { egress: wan, ingress: `ifb-${wan}` }) {
+		let own = filter(qdiscs, (qdisc) => qdisc.dev == device);
+
+		if (root_qdisc == 'cake') {
+			let root = filter(own, (qdisc) => qdisc.kind == 'cake_mq')[0];
+
+			stats[`cake_${direction}`] = cake_tins(own, root?.options?.bandwidth);
+		}
+		else {
+			let leaves = filter(own, (qdisc) => match(qdisc.parent, /^1:1/));
+
+			stats[`${direction}_leaf_qdiscs`] = map(leaves, (qdisc) => ({
+				parent: qdisc.parent,
+				bytes: qdisc.bytes,
+				packets: qdisc.packets,
+				drops: qdisc.drops,
+				overlimits: qdisc.overlimits
+			}));
+		}
+
+		if (root_qdisc == 'hybrid')
+			stats[`hybrid_cake_${direction}`] = cake_tins(filter(own, (qdisc) => match(qdisc.parent, /^1:13:?$/)));
+	}
+
+	return stats;
 }
 
-# Main function to handle RPC calls
-case "$1" in
-    list)
-        # List available methods
-        echo '{"getStats": {}, "getRuleCounters": {}, "getAutorateStats": {"since": 0, "flash": 0}, "getHistoricalStats": {}, "getRrdData": {}}'
-        ;;
-    call)
-        handle_call "$2"
-        ;;
-    *)
-        echo '{"error": "Invalid call"}'
-        ;;
-esac
+// Counters of the rules, IPv4 and IPv6 added up per rule name
+function get_rule_counters() {
+	// -t leaves out the elements of the sets, which can be thousands
+	let ruleset = parse_json(read_output('nft -j -t list table inet dscptag 2>/dev/null'));
+	let totals = {};
+
+	for (let item in ruleset?.nftables) {
+		let family = match(item.rule?.comment, /^(ipv[46])_/)?.[1];
+		let counter = filter(item.rule?.expr, (statement) => statement.counter)?.[0]?.counter;
+
+		if (!family || !counter)
+			continue;
+
+		let name = substr(item.rule.comment, 5);
+
+		totals[name] ??= { rule_name: name, total_packets: 0, total_bytes: 0, ipv4_packets: 0, ipv6_packets: 0 };
+		totals[name].total_packets += counter.packets;
+		totals[name].total_bytes += counter.bytes;
+		totals[name][`${family}_packets`] += counter.packets;
+	}
+
+	return { rule_counters: map(sort(keys(totals)), (name) => totals[name]) };
+}
+
+// The rows of a history file after the given timestamp
+function history_rows(path, fields, since) {
+	let rows = [];
+
+	for (let line in split(readfile(path) ?? '', '\n')) {
+		let row = int(line) > since ? parse_json(`[${line}]`) : null;
+
+		// A power cut can leave a broken row
+		if (length(row) == fields)
+			push(rows, row);
+	}
+
+	return rows;
+}
+
+// Current state, config and history of autorate
+// since: timestamp of the last history row the page has, 0 for all rows
+// flash: 0 to leave out the long-term history
+function get_autorate_stats(args) {
+	if (get_option('autorate', 'enabled') != '1')
+		return { autorate_enabled: false };
+
+	let current = {
+		ul_rate: 0, dl_rate: 0, achieved_ul: 0, achieved_dl: 0,
+		latency: 0, baseline: 0, ul_load_pct: 0, dl_load_pct: 0
+	};
+
+	for (let line in split(readfile(AUTORATE_STATE) ?? '', '\n')) {
+		let entry = split(line, '=');
+
+		if (entry[0] in current)
+			current[entry[0]] = uint(entry[1]);
+	}
+
+	// The defaults are those of the daemon
+	let uprate = uint(get_option('settings', 'UPRATE'));
+	let downrate = uint(get_option('settings', 'DOWNRATE'));
+	let option = (name, fallback) => uint(get_option('autorate', name, fallback));
+
+	// Latencies and thresholds are in tenths of ms (the daemon's internal format)
+	let stats = {
+		autorate_enabled: true,
+		current,
+		config: {
+			base_ul: option('base_ul_rate', uprate),
+			base_dl: option('base_dl_rate', downrate),
+			min_ul: option('min_ul_rate', uprate * 25 / 100),
+			min_dl: option('min_dl_rate', downrate * 25 / 100),
+			max_ul: option('max_ul_rate', uprate * 105 / 100),
+			max_dl: option('max_dl_rate', downrate * 105 / 100),
+			decrease_threshold: option('latency_decrease_threshold', 10) * 10,
+			increase_threshold: option('latency_increase_threshold', 5) * 10
+		}
+	};
+
+	// [[ts,avg_ul,avg_dl,avg_a_ul,avg_a_dl,avg_lat,max_lat,avg_bl,avg_ulp,avg_dlp], ...] (30 days, 10-min buckets)
+	if (args.flash != 0)
+		stats.flash_history = history_rows(AUTORATE_FLASH_HISTORY, 10, 0);
+
+	// The timestamps are uptimes: a page that asks for a later one has rows from before a reboot
+	let since = uint(args.since);
+
+	if (since > int(readfile('/proc/uptime')))
+		since = 0;
+
+	// [[ts,ul,dl,a_ul,a_dl,lat,bl,ulp,dlp], ...] (60 min, 2s resolution)
+	stats.history = history_rows(AUTORATE_HISTORY, 9, since);
+
+	return stats;
+}
+
+const methods = {
+	getStats: { call: get_stats },
+	getRuleCounters: { call: get_rule_counters },
+	getAutorateStats: { args: { since: 0, flash: 0 }, call: get_autorate_stats },
+	// Placeholders without data. A page the browser has cached still calls them.
+	getHistoricalStats: { call: () => ({}) },
+	getRrdData: { call: () => ({}) }
+};
+
+if (ARGV[0] == 'list') {
+	let signatures = {};
+
+	for (let name, method in methods)
+		signatures[name] = method.args ?? {};
+
+	printf('%J\n', signatures);
+}
+else if (ARGV[0] == 'call') {
+	let args = parse_json(stdin.read('all')) ?? {};
+
+	printf('%J\n', methods[ARGV[1]]?.call(args) ?? { error: 'Method not found' });
+}
